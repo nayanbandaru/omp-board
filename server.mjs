@@ -652,7 +652,30 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8">
   <details id="donebox"><summary></summary><div id="donewrap"></div></details>
   <div class="muted" id="empty" hidden>Nothing yet. Add a roadmap item above, or a session appends via append.mjs.</div>
 </main>
-<div id="ov"><div id="ovbox"><div id="ovbar"><span id="ovtitle">task</span><a id="ovnew" href="#" target="_blank">open in tab &#8599;</a><button id="ovx">close &#10005;</button></div><iframe id="ovframe"></iframe></div></div>
+<div id="ov" role="dialog" aria-modal="true" aria-label="Session workspace">
+  <div id="ovbox">
+    <div id="ovbar">
+      <select id="split" aria-label="Add a session to split view"></select>
+      <span id="pane-count" aria-live="polite"></span>
+      <button id="ovx">Close all</button>
+    </div>
+    <div id="workspace">
+      <div id="panes"></div>
+      <div id="divider" role="separator" aria-label="Resize session columns" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="70" aria-valuenow="50" tabindex="0" title="Drag to resize · Double-click to reset"></div>
+    </div>
+  </div>
+</div>
+<template id="pane-template">
+  <section class="pane">
+    <div class="pane-tools">
+      <button class="pane-label" title="Rename session"></button>
+      <a target="_blank" rel="noopener">New tab &#8599;</a>
+      <button class="expand">Expand</button>
+      <button class="close-pane" title="Close this session view">&#215;</button>
+    </div>
+    <iframe></iframe>
+  </section>
+</template>
 <div id="kh"><div class="box">
   <h3>keyboard</h3>
   <table>

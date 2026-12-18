@@ -156,7 +156,7 @@ Keep it that way: no per-comment auto-send, no silent submission.
 | Badge | `.badge`, `.ibadge` | interrupted/running markers |
 | Review bar | `#bar` | fixed bottom, count `#barn`, compact toggle, `#send` (green commit) |
 | Selection button | `#selbtn` | floating "comment" on text selection (orange) |
-| Overlays / float | `#ov`, `#artdlg`, `#kh` | task iframe, captured responses, keyboard help |
+| Overlays / float | `#ov`, `#artdlg`, `#kh` | split session workspace, captured responses, keyboard help |
 | kbd hint | `.kbd`, `kbd`, `.khint` | keyboard affordances |
 
 Buttons: `.b` (neutral control), `.send` (green commit), `.icon` (bare glyph). Destructive

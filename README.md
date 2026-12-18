@@ -47,6 +47,12 @@ omp reads hooks at start-up, so already-running sessions need a restart.
 **Board** (`/`)
 - **Current sessions** as cards, plus a roadmap backlog and a list where you
   can restore completed, dropped or archived tasks.
+- **Split view:** open a card, then choose another session from **+ Split view**.
+  Keep up to four open. Drag the middle divider or use its arrow keys to
+  resize; double-click to reset. Narrow screens stack sessions vertically.
+- **Expand** a pane to read it alone, then **Show all** to return. Each pane
+  keeps its own scroll position and unsent comments. Use **New tab** or
+  Cmd/Ctrl-click a card’s **Open** link for separate browser tabs.
 - **Drag to reorder** by the ⠿ grip; the order persists.
 - **Auto-archive:** cards idle for `TODO_BOARD_ARCHIVE_DAYS` (default 3) move to
   archived, and come back by themselves if the transcript is written again.

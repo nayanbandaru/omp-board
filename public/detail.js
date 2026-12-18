@@ -383,12 +383,8 @@ function hasDrafts(){
 }
 function guardDrafts(e){ if(hasDrafts()){ e.preventDefault(); e.returnValue=true; } }
 window.addEventListener('beforeunload',guardDrafts);
-// Called by the surrounding board before it hides or replaces the iframe.
-function confirmDiscard(){
-  if(hasDrafts() && !confirm('Leave this task and discard unsaved changes?')) return false;
-  window.removeEventListener('beforeunload',guardDrafts);
-  return true;
-}
+const sessionPane=window.frameElement?.closest('.pane');
+if(sessionPane) document.body.classList.add('embedded');
 function syncCommentMark(card){
   var whole=comments.has('w'+card.dataset.i), btn=card.querySelector('.cbtn');
   card.classList.toggle('hascmt',whole || !!card.querySelector('.qc'));
@@ -588,7 +584,7 @@ document.addEventListener('keydown', function(e){
     var popup=document.querySelector('#kh.on,#lb.on');
     if(popup) popup.classList.remove('on');
     else if(pendingSel){ pendingSel=null; document.getElementById('selbtn').style.display='none'; }
-    else if(window.frameElement && window.frameElement.id==='ovframe') window.parent.closeOverlay();
+    else if(sessionPane) window.parent.closeOverlay(sessionPane);
   }
   else if(e.key==='?'){ e.preventDefault(); document.getElementById('kh').classList.toggle('on'); }
 });
