@@ -6,8 +6,8 @@ transcript rendered like a chat (markdown, LaTeX math, highlighted code, images,
 file previews), leave review comments on any turn or highlighted passage, and
 send them back into the session.
 
-- **Zero runtime dependencies.** Plain Node `>=18`, no `npm install`. KaTeX and
-  highlight.js are vendored in `public/vendor/` (see `VERSIONS`); no CDN is needed.
+- **Zero runtime dependencies.** Plain Node `>=18`, no `npm install`. KaTeX,
+  highlight.js and Mermaid are vendored in `public/vendor/` (see `VERSIONS`); no CDN is needed.
 - **Event-sourced.** State is an append-only log in `events/`, one file per
   writer, folded on read. Concurrent sessions never clobber each other.
 - **Localhost only.** The server binds `127.0.0.1`; reach it from a laptop over
@@ -72,6 +72,8 @@ omp reads hooks at start-up, so already-running sessions need a restart.
   `\begin{aligned}…`), highlighted code blocks with copy buttons, agent-drawn
   ```` ```svg ```` figures, pasted images, and **file chips** for local paths
   the agent mentions (click to preview the image, markdown or code).
+- Fenced `mermaid` diagrams render locally. Click a diagram to zoom or use
+  **Diagram source** to inspect and copy the text. Invalid diagrams show their source.
 - The board asks before closing an overlay with unsent comments.
 - Comment on any turn or highlighted passage, then **send the batch** to the
   agent as one prompt.
@@ -147,7 +149,7 @@ append.mjs          CLI write helper (add|update|note|drop)
 show.mjs            terminal view (node show.mjs [--watch])
 smoke.mjs           concurrency, event log, artifact and HTTP regression checks
 hooks/pre/board.js  the omp hook
-public/             board + task page client; vendor/ = KaTeX, highlight.js
+public/             board + task page client; vendor/ = KaTeX, highlight.js, Mermaid
 install.sh          hook shim + optional systemd unit
 ```
 
@@ -166,11 +168,10 @@ node smoke.mjs
 
 - The board cannot answer an approval prompt for you; it tells you which
   session is waiting, and you answer in its terminal.
-- Mermaid diagrams are shown as code, not drawn.
 - A session killed without a clean exit can leave a stale "waiting" flag on its
   card until its next turn.
 
 ## License
 
-MIT; see `LICENSE`. Vendored KaTeX (MIT) and highlight.js (BSD-3-Clause) keep
+MIT; see `LICENSE`. Vendored KaTeX (MIT), Mermaid (MIT) and highlight.js (BSD-3-Clause) keep
 their own licenses in `public/vendor/`.

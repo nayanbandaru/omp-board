@@ -2,5 +2,6 @@ Vendored client libs (served from /assets/vendor/, no CDN).
 
 katex 0.16.47 (MIT): katex.min.js, katex.min.css, fonts/*.woff2
 @highlightjs/cdn-assets 11.12.0 (BSD-3): highlight.min.js (common languages)
+mermaid 13.0.0 (MIT): mermaid.min.js
 
 Update: npm pack <pkg>@<ver>, copy the same files.

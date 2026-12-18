@@ -27,7 +27,7 @@ export const RENDER_GUIDE =
   + "- Prefer bullet or numbered lists for enumerations and GFM tables (| col | col |) for structured comparisons.\n"
   + "- Do not narrate tool steps in prose — the board already shows them; keep only conclusions in your text.\n"
   + "- Attach a plot or screenshot with `/board figure <path.png> [caption]` and it renders inline at that point.\n"
-  + "- Renders: headings, bold/italic, lists, tables, blockquotes, links, code, LaTeX math ($…$ inline, $$…$$ display), inline ```svg figures, and images/files at paths you mention. Does NOT render: raw HTML, mermaid, callouts — avoid them.";
+  + "- Renders: headings, bold/italic, lists, tables, blockquotes, links, code, LaTeX math ($…$ inline, $$…$$ display), ```mermaid diagrams, inline ```svg figures, and images/files at paths you mention. Does NOT render: raw HTML or callouts — avoid them.";
 
 // The default spawn prompt (fresh start vs. --continue resume): the original
 // core instruction (byte-identical to runSession's) plus the Phase-1 render

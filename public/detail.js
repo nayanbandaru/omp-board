@@ -36,6 +36,70 @@ function codeBlock(code, lang){
   return '<div class="cblk"><div class="chd"><span class="clang">'+esc(h.lang||'text')+'</span><button class="ccopy" type="button">copy</button></div>'
     + '<pre class="code"><code class="hljs">'+h.html+'</code></pre></div>';
 }
+
+// Transcript refreshes rebuild the markup. Reuse recent renders (including
+// pending ones) instead of starting the same layout work on each refresh.
+const diagrams=new Map(), pendingDiagrams=new Map();
+let diagramWorker, diagramId=0;
+function diagramFor(source){
+  if(diagrams.has(source)) return diagrams.get(source);
+  if(!diagramWorker){
+    diagramWorker=new Worker('/assets/diagrams.js');
+    diagramWorker.onmessage=({data})=>{
+      pendingDiagrams.get(data.id)(data);
+      pendingDiagrams.delete(data.id);
+    };
+    diagramWorker.onerror=()=>{
+      for(const resolve of pendingDiagrams.values()) resolve({error:'Diagram renderer unavailable'});
+      pendingDiagrams.clear();
+      diagrams.clear();
+      diagramWorker.terminate();
+      diagramWorker=null;
+    };
+  }
+  const id=++diagramId;
+  const result=new Promise(resolve=>pendingDiagrams.set(id,resolve));
+  if(diagrams.size>=32) diagrams.delete(diagrams.keys().next().value);
+  diagrams.set(source,result);
+  diagramWorker.postMessage({id,source});
+  return result;
+}
+const nearbyCharts=new IntersectionObserver(entries=>{
+  for(const {target,isIntersecting} of entries){
+    if(!isIntersecting || !target.isConnected) continue;
+    nearbyCharts.unobserve(target);
+    target.draw();
+  }
+},{rootMargin:'500px'});
+customElements.define('mermaid-chart',class extends HTMLElement{
+  connectedCallback(){ nearbyCharts.observe(this); }
+  disconnectedCallback(){ nearbyCharts.unobserve(this); }
+  async draw(){
+    const result=await diagramFor(this.querySelector('code').textContent);
+    if(!this.isConnected) return;
+    const status=this.querySelector('.diagram-status');
+    const pinned=this.closest('#review') && atBottom();
+    if(result.error){
+      status.textContent='Could not draw diagram';
+      status.title=result.error;
+      this.querySelector('details').open=true;
+    }else{
+      const img=new Image();
+      img.alt='Mermaid '+result.diagramType+' diagram';
+      img.width=Math.ceil(result.width);
+      img.height=Math.ceil(result.height);
+      img.src=result.src;
+      const zoom=document.createElement('button');
+      zoom.type='button';
+      zoom.title='Zoom diagram';
+      zoom.setAttribute('aria-pressed','false');
+      zoom.onclick=()=>zoom.setAttribute('aria-pressed',zoom.getAttribute('aria-pressed')!=='true');
+      zoom.append(img);
+      status.replaceChildren(zoom);
+    }
+    if(pinned) toBottom();
+  }
+});
 // Image mode isolates SVG styles, ids and scripts from the review page.
 // Copy the figure's theme variables once, since images don't inherit CSS.
 var svgTheme;
@@ -138,6 +202,7 @@ function md(src){
     var m0=reItem.exec(lines[start]), base=m0[1].length, j=start, region=[];
     while(j<lines.length){
       var ln2=lines[j];
+      if(/^\s*(```|~~~)/.test(ln2)) break;
       if(ln2.trim()===''){ var k=j; while(k<lines.length && lines[k].trim()==='') k++;
         if(k<lines.length){ var mm=reItem.exec(lines[k]);
           if((mm && mm[1].length>=base) || (indentOf(lines[k])>base && !/^#{1,6}\s/.test(lines[k].trim()))){ region.push(''); j++; continue; } }
@@ -165,12 +230,17 @@ function md(src){
   }
   while(i<lines.length){
     var ln=lines[i];
-    if(ln.trim().slice(0,3)===FENCE){
+    var fence=ln.trim().slice(0,3);
+    if(fence===FENCE || fence==='~~~'){
       var lang=ln.trim().slice(3).trim().split(/\s+/)[0].toLowerCase(), buf=[]; i++;
-      while(i<lines.length && lines[i].trim().slice(0,3)!==FENCE){ buf.push(lines[i]); i++; } i++;
+      while(i<lines.length && lines[i].trim().slice(0,3)!==fence){ buf.push(lines[i]); i++; } i++;
       var code=buf.join('\n');
       if(lang==='math') out.push(tex(code, true));
       else if(lang==='svg'){ var sv=svgSafe(code); out.push(sv ? '<div class="svgw">'+sv+'</div>' : codeBlock(code,'xml')); }
+      else if(lang==='mermaid'||lang==='mmd'){
+        out.push('<mermaid-chart><div class="diagram-status">Drawing diagram…</div><details><summary>Diagram source</summary>'
+          +codeBlock(code,'mermaid')+'</details></mermaid-chart>');
+      }
       else out.push(codeBlock(code, lang));
       continue;
     }
@@ -192,7 +262,7 @@ function md(src){
     var para=[ln]; i++;
     while(i<lines.length){ var nx=lines[i];
       if(nx.trim()==='') break;
-      if(nx.trim().slice(0,3)===FENCE) break;
+      if(nx.trim().slice(0,3)===FENCE || nx.trim().slice(0,3)==='~~~') break;
       if(isMathOpen(nx)) break;
       if(/^#{1,6}\s/.test(nx)) break;
       if(/^\s*>\s?/.test(nx)) break;
