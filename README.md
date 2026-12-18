@@ -34,10 +34,12 @@ alone; review and move those aside before reinstalling with `--systemd`.
 To give **every new omp session its own card** automatically:
 
 ```sh
-echo 'export TODO_BOARD_AUTOSESSION=1' >> ~/.bashrc
+./install.sh --auto
 ```
 
-Without it, a session joins the board only via `/board add` or `/board claim`.
+This works across shells. Set `TODO_BOARD_AUTOSESSION=0` to opt out for one
+session. A plain `./install.sh` restores manual registration (`/board add` or
+`/board claim`) unless you set `TODO_BOARD_AUTOSESSION=1`.
 omp reads hooks at start-up, so already-running sessions need a restart.
 
 ## What you get
@@ -52,8 +54,10 @@ omp reads hooks at start-up, so already-running sessions need a restart.
   approval prompt, asks a question (`ask` tool), or finishes its turn. You get an
   in-page toast plus an optional desktop notification (header toggles);
   clicking either opens the card.
-- **In terminal** badge while the session is open in a terminal, and a
-  copyable `omp --resume <id>` line on each card.
+- Automatic cards show the project and first prompt until omp names the
+  session. Click a title to rename it; manual names stick.
+- Search active cards by title, project, prompt or ID. Use **Copy resume**
+  for the terminal command, or **Details** for the transcript path and task controls.
 
 **Task page** (`/task/<id>`)
 - Transcript as a conversation: your prompts, the agent's replies, tool calls

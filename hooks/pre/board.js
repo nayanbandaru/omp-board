@@ -4,7 +4,7 @@
 // ~/.omp/agent/hooks/pre/board.js that re-exports it, so every omp session
 // loads it and this file can find the rest of the repo next to itself.
 // Sessions pick up existing cards by transcript. New cards are explicit
-// (/board add) unless TODO_BOARD_AUTOSESSION=1. Board-launched workers get
+// (/board add) unless installed with --auto or TODO_BOARD_AUTOSESSION=1. Workers get
 // their task from TODO_BOARD_TASK. No session auto-closes a task.
 // The hook also injects the backlog, reports waiting states and delivers
 // browser reviews directly to the linked terminal.
@@ -20,7 +20,6 @@ import { readFileSync, writeFileSync, renameSync, unlinkSync, readdirSync, mkdir
 const BOARD_DIR = process.env.TODO_BOARD_CODE || resolve(dirname(realpathSync(fileURLToPath(import.meta.url))), "..", "..");
 const AUTOCAP = process.env.TODO_BOARD_AUTOCAP === "1";         // auto-attach notable tool outputs
 const CAP_MIN = Number(process.env.TODO_BOARD_AUTOCAP_MIN || 400); // min chars to auto-capture
-const AUTOSESS = process.env.TODO_BOARD_AUTOSESSION === "1";
 const PINNED = /^t_[a-z0-9]+$/.test(process.env.TODO_BOARD_TASK || "") ? process.env.TODO_BOARD_TASK : null;
 
 let _lib = null;
@@ -44,10 +43,10 @@ function sessionKey(file) {
   const um = b.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
   return um ? um[1].toLowerCase() : file;
 }
-function initState(file, key, { appendEvent, fold, readAllEvents }) {
+function initState(file, key, { appendEvent, fold, readAllEvents }, auto, cwd) {
   const h = createHash("sha1").update(key).digest("hex");
   const sess = "s_" + h.slice(0, 6), autoId = "t_" + h.slice(0, 8);
-  const st = { sess, taskId: PINNED, titled: true };
+  const st = { sess, taskId: PINNED };
   if (PINNED) {
     appendEvent(sess, { op: "update", id: PINNED, owner: sess, status: "doing", waiting: "", waitText: "", waitSince: "" });
   } else if (file) {
@@ -62,50 +61,36 @@ function initState(file, key, { appendEvent, fold, readAllEvents }) {
     if (hit) {
       st.taskId = hit.id;
       st.boundPath = hit.session;
-      st.titled = !/^session s_/.test(hit.title || "");
+      st.needsPrompt = hit.autoTitle && !hit.firstPrompt;
       if (hit.waiting) st.waitKey = hit.waiting + "\u0000" + hit.waitText;
-    } else if (AUTOSESS) {
-      appendEvent(sess, { op: "add", id: autoId, title: "session " + sess, status: "doing", priority: 1, session: file, archived: "" });
-      st.taskId = autoId; st.boundPath = file; st.titled = false;
+    } else if (auto) {
+      const project = cwd ? basename(cwd) : "";
+      appendEvent(sess, { op: "add", id: autoId, project, autoTitle: true,
+        title: project ? `New session in ${project}` : "New session",
+        status: "doing", priority: 1, session: file, archived: "" });
+      st.taskId = autoId; st.boundPath = file; st.needsPrompt = true;
     }
   }
   return st;
 }
 
-// readable card title: omp's own session title record (latest wins), else the
-// first human prompt (skill-launched sessions often have no plain user text)
-function firstUserTitle(file) {
-  try {
-    let ompTitle = null, prompt = null;
-    for (const l of readFileSync(file, "utf8").split("\n")) {
-      if (!l.trim()) continue;
-      let o; try { o = JSON.parse(l); } catch { continue; }
-      if (o.type === "title" && typeof o.title === "string" && o.title.trim()) { ompTitle = o.title.trim(); continue; }
-      if (prompt || o.type !== "message" || !o.message || o.message.role !== "user") continue;
-      const c = o.message.content;
-      let tx = typeof c === "string" ? c : Array.isArray(c) ? c.filter((b) => b && b.type === "text").map((b) => b.text).join(" ") : "";
-      tx = tx.replace(/\s+/g, " ").trim();
-      if (tx) prompt = tx;
-    }
-    const t = ompTitle || prompt;
-    return t ? t.slice(0, 80) : null;
-  } catch {}
-  return null;
-}
-// Keep the transcript path current across moves, and replace placeholder titles.
-// Board-spawned runs (TODO_BOARD_TASK) are left to the server's own binding.
-async function autoRefresh(ctx, st) {
+// The prompt is available before omp flushes the first message to disk.
+// Save it separately so it cannot overwrite a rename from the browser.
+async function autoRefresh(ctx, st, prompt) {
   if (!st.taskId || PINNED) return;
   const cur = keyOf(ctx);
   if (!cur) return;
-  const { appendEvent } = await lib();
+  const { appendEvent, promptSummary } = await lib();
   if (cur !== st.boundPath) {
     appendEvent(st.sess, { op: "update", id: st.taskId, session: cur });
     st.boundPath = cur;
   }
-  if (!st.titled) {
-    const title = firstUserTitle(cur);
-    if (title) { appendEvent(st.sess, { op: "update", id: st.taskId, title }); st.titled = true; }
+  if (st.needsPrompt && prompt) {
+    const firstPrompt = promptSummary(prompt);
+    if (firstPrompt) {
+      appendEvent(st.sess, { op: "update", id: st.taskId, firstPrompt });
+      st.needsPrompt = false;
+    }
   }
 }
 
@@ -117,7 +102,15 @@ function taskLine(t) {
   return `${t.status === "done" ? "[x]" : t.status === "doing" ? "[~]" : t.status === "blocked" ? "[!]" : "[ ]"} ${t.title} (p${t.priority}${t.owner ? " @" + t.owner : ""}) ${t.id}`;
 }
 
+export function autoBoard(pi) {
+  return register(pi, process.env.TODO_BOARD_AUTOSESSION !== "0");
+}
+
 export default function board(pi) {
+  return register(pi, process.env.TODO_BOARD_AUTOSESSION === "1");
+}
+
+function register(pi, auto) {
   const log = (m) => { try { pi.logger.info(`[omp-board] ${m}`); } catch {} };
   const states = new Map();
   const state = async (ctx) => {
@@ -128,7 +121,7 @@ export default function board(pi) {
       states.set(key, states.get(""));
       states.delete("");
     }
-    if (!states.has(key)) states.set(key, initState(file, key, L));
+    if (!states.has(key)) states.set(key, initState(file, key, L, auto && ctx.agent?.kind !== "sub", ctx.cwd));
     return states.get(key);
   };
 
@@ -223,10 +216,10 @@ export default function board(pi) {
   };
 
   // inject the live backlog into context every turn
-  pi.on("before_agent_start", async (_e, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     try {
       const st = await state(ctx);
-      await autoRefresh(ctx, st);
+      await autoRefresh(ctx, st, event.prompt);
       startLink(ctx, st);
       const b = await boardSnapshot();
       const open = b.tasks.filter((t) => t.status !== "done" && t.status !== "dropped");
@@ -238,7 +231,8 @@ export default function board(pi) {
         if (mine.notes) lines.push(`  human notes: ${mine.notes}`);
         if (mine.artifacts && mine.artifacts.length) lines.push(`  artifacts attached: ${mine.artifacts.length}`);
       }
-      const rest = open.filter((t) => t.id !== st.taskId);
+      // Automatic session previews belong on the board, not in unrelated prompts.
+      const rest = open.filter((t) => t.id !== st.taskId && !t.autoTitle);
       if (rest.length) {
         lines.push(`OPEN ITEMS (${rest.length}):`);
         for (const t of rest.slice(0, 8)) lines.push("  " + taskLine(t));
@@ -333,7 +327,7 @@ export default function board(pi) {
           if (file && !PINNED) event.session = file;
           if (st.waitKey && st.taskId !== id) await wait(ctx, "", "");
           appendEvent(st.sess, { ...event, owner: st.sess });
-          st.taskId = id; st.boundPath = event.session; st.titled = true; st.waitKey = "";
+          st.taskId = id; st.boundPath = event.session; st.needsPrompt = false; st.waitKey = "";
           startLink(ctx, st);
           return say(adding ? `board: added ${id} — ${rest}` : `board: claimed ${id}`);
         }
@@ -350,7 +344,7 @@ export default function board(pi) {
         if (sub === "task") {
           if (!rest) return say("board: usage /board task <new title>");
           appendEvent(st.sess, { op: "update", id: st.taskId, title: rest });
-          st.titled = true;
+          st.needsPrompt = false;
           return say(`board: title -> ${rest}`);
         }
         if (sub === "figure" || sub === "fig") {

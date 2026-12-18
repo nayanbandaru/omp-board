@@ -252,8 +252,9 @@ function header(task, rev){
     + (terminal?'<span class="badge">in terminal</span>':'')
     + (running?'<span class="badge run">&#9211; running</span>':'')
     + (task.interrupted&&!running?'<span class="badge intr">&#9208; interrupted</span>':'')
-    + '<span>p'+task.priority+'</span><span>owner: '+esc(task.owner||'-')+'</span>'+extra
-    + '<span>updated '+when(task.updated)+'</span>';
+    + (task.project?'<span>'+esc(task.project)+'</span>':'')
+    + '<span>p'+task.priority+'</span>'+(task.owner && !/^s_[0-9a-f]+$/.test(task.owner)?'<span>owner: '+esc(task.owner)+'</span>':'')+extra
+    + '<span>updated '+when(task.activity||task.updated)+'</span>';
   document.getElementById('notes').innerHTML = task.notes ? '<div class="notes">'+esc(task.notes)+'</div>' : '';
   var log = task.log||[];
   document.getElementById('logbox').innerHTML = log.length ? log.map(function(e){ return '<div class="logline"><span class="lt">'+when(e.ts)+'</span>'+esc(e.text)+(e.sess?' <span class="lt">('+esc(e.sess)+')</span>':'')+'</div>'; }).join('') : '';

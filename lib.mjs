@@ -17,7 +17,17 @@ export function root() {
 export const eventsDir = () => join(root(), "events");
 export const artifactsDir = () => join(root(), "artifacts");
 
-export const FIELDS = ["title", "status", "priority", "owner", "notes", "order", "session", "interrupted", "archived", "opened", "rank", "waiting", "waitText", "waitSince"];
+export const FIELDS = ["title", "status", "priority", "owner", "notes", "order", "session", "project", "firstPrompt", "interrupted", "archived", "opened", "rank", "waiting", "waitText", "waitSince"];
+
+export function promptSummary(content) {
+  let text = Array.isArray(content)
+    ? content.filter(b => b?.type === "text").map(b => b.text).join(" ")
+    : content;
+  if (typeof text !== "string") return "";
+  text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+    .replace(/<(?:chrome-tab|IMG|ATT|SEC)\b[^>]*\/>/gi, "").replace(/\s+/g, " ").trim();
+  return text.length > 140 ? text.slice(0, 139).trimEnd() + "…" : text;
+}
 // event keys that are bookkeeping, not content: a rank-only update (drag
 // reorder) must not count as activity, or reordering would block auto-archive.
 const META_KEYS = new Set(["ts", "sess", "op", "id", "rank", "_file", "_line"]);
@@ -94,6 +104,12 @@ export function fold(events) {
         t.artifacts.push(a);
       } else {
         for (const k of FIELDS) if (ev[k] !== undefined) t[k] = ev[k];
+        if (ev.title !== undefined) {
+          // Legacy auto-cards were named "session s_<hash>". A later rename,
+          // including an explicit /board task, always takes precedence.
+          t.autoTitle = ev.autoTitle === true || (op === "add" && /^session s_[a-f0-9]+$/i.test(ev.title));
+        }
+        if (t.autoTitle && t.firstPrompt) t.title = t.firstPrompt;
         if (ev.priority !== undefined) t.priority = Number(ev.priority) || 0;
         if (ev.rank !== undefined) t.rank = ev.rank === "" || ev.rank === null ? null : Number(ev.rank);
       }

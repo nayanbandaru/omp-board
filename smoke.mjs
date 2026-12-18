@@ -142,6 +142,20 @@ try {
   ok("partial file mentions are not authorized", (await fetch(preview)).status === 403);
   writeFileSync(path, message("See `sample.txt`."));
   ok("an exact file mention becomes readable on update", (await (await fetch(preview)).text()) === "preview");
+
+  const auto = "t_auto";
+  const autoFile = join(dir, "sessions", "auto.jsonl");
+  lib.appendEvent("hook", { op: "add", id: auto, session: autoFile, autoTitle: true, project: "orchard", title: "New session in orchard" });
+  const card = async () => (await (await fetch(base + "/api/board")).json()).board.tasks.find(t => t.id === auto);
+  ok("new sessions identify the project before the first prompt", (await card()).title === "New session in orchard");
+  const firstPrompt = lib.promptSummary("<system-reminder>ignore</system-reminder> Check the harvest");
+  lib.appendEvent("hook", { op: "update", id: auto, firstPrompt });
+  ok("first prompt names the card before transcript creation", (await card()).title === "Check the harvest");
+  writeFileSync(autoFile, '{"type":"title","title":"Harvest report"}\n{"type":"session","title":"Older title"}\n');
+  ok("omp title replaces the prompt without another board event", (await card()).title === "Harvest report");
+  await post("edit", { edits: [{ op: "update", id: auto, title: "My harvest" }] });
+  writeFileSync(autoFile, '{"type":"title_change","title":"Later name"}\n');
+  ok("manual names survive later omp title changes", (await card()).title === "My harvest");
 } finally {
   server.kill();
   rmSync(dir, { recursive: true, force: true });

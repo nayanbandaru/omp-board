@@ -1,15 +1,24 @@
 const STATUSES = window.__BOOT__.statuses;
-const RANK = Object.fromEntries(STATUSES.map((s,i)=>[s,i]));
 const boardTitle = document.title;
 let rev = -1, SPAWNING = new Set(), lastSpawnKey = "", LIVE = {};
 let repaint = false, pendingEdits = 0, writes = Promise.resolve();
+const search=document.getElementById('search');
+let filter='all', cards=new Map();
+const dateLabel=new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
 
 // All three board endpoints return snapshots. Alerts must still update when
 // a field is in use, but replacing the cards would destroy the active editor.
 function syncBoard(d){
   if(!d.board || d.rev<rev) return;
   var key=(d.spawning||[]).join(',')+'|'+JSON.stringify(d.live||{});
-  if(d.rev!==rev || key!==lastSpawnKey){
+  // omp names a transcript in place, without writing a board event.
+  const changed=d.board.tasks.some(t=>{
+    if(!t.session) return false;
+    const prev=cards.get(t.id);
+    return !prev || prev.title!==t.title || prev.project!==t.project || prev.preview!==t.preview ||
+      Math.floor(prev.activity/60000)!==Math.floor(t.activity/60000);
+  });
+  if(d.rev!==rev || key!==lastSpawnKey || changed){
     rev=d.rev; lastSpawnKey=key;
     SPAWNING=new Set(d.spawning||[]); LIVE=d.live||{};
     checkWaits(d.board.tasks);
@@ -39,7 +48,6 @@ async function post(edits){
 function edit(e){ return post([e]); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
 function isSess(t){ return !!t.session || !!LIVE[t.id] || t.status==='doing' || SPAWNING.has(t.id) || (t.artifacts&&t.artifacts.length>0); }
-function sidOf(t){ var s=String(t.session||t.origin_session||''); s=s.split('/').pop(); return s.length>36? s.slice(0,16)+'\u2026'+s.slice(-15): s; }
 // omp accepts an id prefix for --resume; ids are UUIDv7, whose first 12 hex
 // digits are the creation time in ms, so 13 chars (with the dash) stay unique.
 function resumeId(t){ var m=String(t.session||'').match(/_([0-9a-f]{8}-[0-9a-f]{4})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/i); return m?m[1]:''; }
@@ -47,31 +55,30 @@ function stSel(t){ return '<select class="st st-'+t.status+'" title="status">'+S
 function prioSel(t){ return '<select class="prio" title="priority">'+[0,1,2,3].map(function(p){return '<option '+(p===t.priority?'selected':'')+' value="'+p+'">p'+p+'</option>';}).join('')+'</select>'; }
 
 function sessCard(t){
-  var run=SPAWNING.has(t.id);
-  var nart=(t.artifacts&&t.artifacts.length)||0;
-  var intr=(t.interrupted&&!run);
-  var wt=WAIT[t.waiting];
-  return '<article class="card'+(run?' running':'')+(intr?' intr':'')+(wt&&wt.urgent?' waitq':'')+'" data-id="'+esc(t.id)+'">'
-    + '<div class="ctop"><span class="grip" title="drag to reorder">&#10303;</span>'+stSel(t)
-      + (run?'<span class="spin" title="running">&#10227;</span>':'')
-      + (intr?'<span class="ibadge" title="idle-cap interrupted; still resumable">&#9208; interrupted</span>':'')
-      + (LIVE[t.id]?'<span class="tbadge" title="open in a terminal (pid '+LIVE[t.id].pid+'): reviews from the board are typed into that session">&#9000; in terminal</span>':'')
-      + (wt?'<span class="wbadge w-'+t.waiting+'" title="'+esc(t.waitText||'')+' (since '+esc(t.waitSince||'')+')">'+wt.icon+' '+wt.label+'</span>':'')
-      + '<span class="pchip p'+t.priority+'">p'+t.priority+'</span>'
-      + '<span class="sp"></span>'
-      + '<button class="icon drop" title="drop">&#215;</button></div>'
-    + '<div class="title" contenteditable="plaintext-only" title="click to rename">'+esc(t.title)+'</div>'
-    + '<div class="sub" title="'+esc(t.session||t.origin_session||'')+'">'+ (esc(sidOf(t))||'&mdash;') + (nart?'  &#183; '+nart+' &#9633;':'') + '</div>'
-    + (resumeId(t)?'<div class="rid"><code class="ridc" data-cmd="omp --resume '+resumeId(t)+'" title="click to copy: resume this card\'s session in a terminal">omp --resume '+resumeId(t)+'</code></div>':'')
-    + '<div class="cfoot">'
-      + (run?'<button class="b res" disabled>running&#8230;</button>':LIVE[t.id]?'<button class="b res" disabled title="open in a terminal: continue it there, or review from its page">in terminal</button>':'<button class="b res run">&#9654; resume</button>')
-      + '<button class="b open" data-open="'+esc(t.id)+'">open &#8599;</button>'
-      + '<span class="sp"></span>'
-      + '<button class="icon more" title="details">&#9776;</button></div>'
-    + '<div class="exp">'
-      + '<label class="fl">priority '+prioSel(t)+'</label>'
-      + '<input class="own" value="'+esc(t.owner)+'" placeholder="owner">'
-      + '<textarea class="notes" placeholder="notes">'+esc(t.notes)+'</textarea></div>'
+  const run=SPAWNING.has(t.id), intr=t.interrupted&&!run, wt=WAIT[t.waiting];
+  const resume=resumeId(t), date=new Date(t.activity||t.updated);
+  const preview=wt?.urgent && t.waitText || t.notes || t.preview;
+  return '<article class="card'+(run?' running':'')+(intr?' intr':'')+(wt?.urgent?' waitq':'')+'" data-id="'+esc(t.id)+'">'
+    + '<div class="ctop"><span class="grip" title="Drag to reorder">&#10303;</span>'
+    + '<span class="project" title="'+esc(t.project)+'">'+esc(t.project||'Session')+'</span>'
+    + '<time title="'+esc(date.toLocaleString())+'">'+(Number.isFinite(+date)?esc(dateLabel.format(date)):'')+'</time></div>'
+    + '<div class="title" contenteditable="plaintext-only" title="Click to rename">'+esc(t.title||'Untitled session')+'</div>'
+    + (preview?'<div class="preview">'+esc(preview)+'</div>':'')
+    + '<div class="signals">'+stSel(t)
+    + (run?'<span class="spin">Running</span>':'')
+    + (intr?'<span class="ibadge">Interrupted</span>':'')
+    + (LIVE[t.id]?'<span class="tbadge" title="Reviews go to this terminal">In terminal</span>':'')
+    + (wt?'<span class="wbadge w-'+t.waiting+'" title="'+esc(t.waitText)+'">'+wt.label+'</span>':'')
+    + (t.artifacts?.length?'<span class="attachments">'+t.artifacts.length+' files</span>':'')+'</div>'
+    + '<div class="cfoot"><button class="b open" data-open="'+esc(t.id)+'">Open &#8599;</button>'
+    + (!run&&!LIVE[t.id]?'<button class="b res run">Resume</button>':'')
+    + (resume?'<button class="ridc" data-cmd="omp --resume '+resume+'" title="Copy omp --resume '+resume+'">Copy resume</button>':'')
+    + '<button class="icon more" title="Details" aria-label="Details" aria-expanded="false">&hellip;</button></div>'
+    + '<div class="exp"><div class="sub">'+esc(t.session||t.id)+'</div>'
+    + '<label class="fl">Priority '+prioSel(t)+'</label>'
+    + '<input class="own" value="'+esc(t.owner)+'" placeholder="Owner">'
+    + '<textarea class="notes" placeholder="Notes">'+esc(t.notes)+'</textarea>'
+    + '<button class="icon drop">Drop session</button></div>'
     + '</article>';
 }
 function roadItem(t){
@@ -98,23 +105,51 @@ function doneRow(t){
 }
 function setNum(id,n){ var e=document.getElementById(id); if(e) e.textContent=n; }
 
+function filterSessions(){
+  const query=search.value.trim().toLowerCase();
+  let shown=0;
+  document.querySelectorAll('#sesswrap .card').forEach(el=>{
+    const t=cards.get(el.dataset.id);
+    const matches=filter==='all' || (filter==='waiting' && WAIT[t.waiting]) ||
+      (filter==='live' && LIVE[t.id]) || (filter==='running' && SPAWNING.has(t.id));
+    el.hidden=!matches || (!!query && ![t.title,t.preview,t.project,t.session,t.id,t.notes].some(v=>v && v.toLowerCase().includes(query)));
+    if(!el.hidden) shown++;
+  });
+  const empty=document.getElementById('no-results');
+  if(empty) empty.hidden=shown>0;
+  if(kid && document.querySelector('.card[hidden].kfoc')) { kid=null; applyKfoc(); }
+}
+search.addEventListener('input',filterSessions);
+document.querySelector('.filters').addEventListener('click',e=>{
+  const btn=e.target.closest('[data-filter]');
+  if(!btn) return;
+  filter=btn.dataset.filter;
+  document.querySelectorAll('[data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===btn)));
+  filterSessions();
+});
+
 function paint(board){
   var tasks=board.tasks;
+  cards=new Map(tasks.map(t=>[t.id,t]));
   var expanded=document.querySelectorAll('.open-exp[data-id]');
   var live=tasks.filter(function(t){return t.status!=='done'&&t.status!=='dropped';});
   var done=tasks.filter(function(t){return t.status==='done'||t.status==='dropped';});
   var sessions=live.filter(isSess);
   var road=live.filter(function(t){return !isSess(t);});
-  sessions.sort(function(a,b){ return byRank(a,b) || (SPAWNING.has(b.id)-SPAWNING.has(a.id)) || (RANK[a.status]-RANK[b.status]) || (a.priority-b.priority) || (a.order-b.order); });
+  sessions.sort((a,b)=>byRank(a,b) || Number(!!WAIT[b.waiting]?.urgent)-Number(!!WAIT[a.waiting]?.urgent) ||
+    Number(SPAWNING.has(b.id))-Number(SPAWNING.has(a.id)) || (b.activity||Date.parse(b.updated))-(a.activity||Date.parse(a.updated)));
   road.sort(function(a,b){ return byRank(a,b) || (a.priority-b.priority) || (a.order-b.order); });
   done.sort(function(a,b){ return (b.updated<a.updated?-1:b.updated>a.updated?1:0); });
 
   var running=sessions.filter(function(t){return SPAWNING.has(t.id);}).length;
-  setNum('h-run',running); setNum('h-sess',sessions.length); setNum('h-road',road.length); setNum('h-done',done.length);
+  setNum('h-run',running); setNum('h-sess',sessions.length);
+  setNum('h-live',sessions.filter(t=>LIVE[t.id]).length);
+  setNum('h-wait',sessions.filter(t=>WAIT[t.waiting]).length);
   setNum('sesscount',sessions.length); setNum('roadcount',road.length);
 
-  document.getElementById('sesswrap').innerHTML = sessions.length? sessions.map(sessCard).join('')
-    : '<div class="muted">No active sessions. Start one from the roadmap, or append via a session hook.</div>';
+  document.getElementById('sesswrap').innerHTML = sessions.length
+    ? sessions.map(sessCard).join('')+'<div class="muted" id="no-results" hidden>No sessions match. Try a different filter or search.</div>'
+    : '<div class="muted">No active sessions. Open a new omp session or start a roadmap item below.</div>';
   document.getElementById('roadwrap').innerHTML = road.map(roadItem).join('');
   document.getElementById('roadempty').hidden = road.length!==0;
   document.getElementById('donewrap').innerHTML = done.map(doneRow).join('');
@@ -123,9 +158,12 @@ function paint(board){
   document.getElementById('empty').hidden = tasks.length!==0;
   expanded.forEach(function(old){
     var card=document.querySelector('[data-id="'+CSS.escape(old.dataset.id)+'"]');
-    if(card) card.classList.add('open-exp');
+    if(card){ card.classList.add('open-exp'); card.querySelector('.more')?.setAttribute('aria-expanded','true'); }
   });
   applyKfoc();
+  filterSessions();
+  const frame=document.getElementById('ovframe');
+  if(frame.dataset.task) document.getElementById('ovtitle').textContent=cards.get(frame.dataset.task)?.title||'Session';
 }
 
 /* ---- waiting-on-you alerts ----
@@ -145,8 +183,8 @@ function setAPref(k, v){ try{ localStorage.setItem('tb_alert_'+k, v?'1':'0'); }c
 function canNotify(){ return typeof Notification!=='undefined' && Notification.permission==='granted' && aPref('desk', true); }
 function paintAlertBtns(){
   var n=document.getElementById('notifbtn'), i=document.getElementById('idlebtn');
-  if(n) n.innerHTML='&#128276; desktop alerts: '+(typeof Notification==='undefined'?'unsupported':Notification.permission==='denied'?'blocked in browser':canNotify()?'on':'off');
-  if(i) i.textContent='turn-finished alerts: '+(aPref('idle', true)?'on':'off');
+  if(n) n.textContent='Desktop alerts: '+(typeof Notification==='undefined'?'unavailable':Notification.permission==='denied'?'blocked':canNotify()?'on':'off');
+  if(i) i.textContent='Turn alerts: '+(aPref('idle', true)?'on':'off');
 }
 document.getElementById('notifbtn').onclick=async function(){
   if(typeof Notification==='undefined') return;
@@ -229,7 +267,10 @@ document.getElementById('toasts').addEventListener('click', function(e){
 function byRank(a,b){ var ha=a.rank!=null, hb=b.rank!=null; if(ha&&hb) return a.rank-b.rank; if(ha!==hb) return ha?1:-1; return 0; }
 var drag=null;
 function wrapIds(w){ return Array.prototype.map.call(w.querySelectorAll(':scope > [data-id]'), function(x){ return x.getAttribute('data-id'); }); }
-document.addEventListener('pointerdown', function(e){ var g=e.target.closest&&e.target.closest('.grip'); if(!g) return; var c=g.closest('.card,.ritem'); if(c) c.draggable=true; });
+document.addEventListener('pointerdown', function(e){
+  const c=e.target.closest('.grip')?.closest('.card,.ritem');
+  if(c && !(c.matches('.card') && (filter!=='all'||search.value.trim()))) c.draggable=true;
+});
 document.addEventListener('pointerup', function(){ if(drag) return; var c=document.querySelectorAll('[draggable="true"]'); for(var n=0;n<c.length;n++) c[n].draggable=false; });
 document.addEventListener('dragstart', function(e){
   var c=e.target.closest&&e.target.closest('.card[draggable="true"],.ritem[draggable="true"]'); if(!c) return;
@@ -297,7 +338,7 @@ document.addEventListener('blur', async function(ev){
 }, true);
 document.addEventListener('click', function(ev){
   var t=ev.target;
-  if(t.classList.contains('more')){ var c=t.closest('.card,.ritem'); if(c) c.classList.toggle('open-exp'); return; }
+  if(t.classList.contains('more')){ var c=t.closest('.card,.ritem'); if(c) t.setAttribute('aria-expanded',String(c.classList.toggle('open-exp'))); return; }
   if(t.classList.contains('drop')){ var id=idOf(t); if(id) edit({op:'drop',id}); return; }
   if(t.classList.contains('restore')){ var idr=idOf(t); if(idr) edit({op:'update',id:idr,status:t.dataset.status,archived:''}); return; }
   if(t.classList.contains('run')){ var id2=idOf(t); var node=t.closest('[data-id]'); var ttl=node&&node.querySelector('.title')?node.querySelector('.title').textContent:id2; if(id2) runTask(id2,ttl); return; }
@@ -310,7 +351,8 @@ function openOverlay(id){
   if(!canLeaveOverlay()) return false;
   frame.src=url;
   document.getElementById('ovnew').href='/task/'+id;
-  document.getElementById('ovtitle').textContent='task '+id;
+  frame.dataset.task=id;
+  document.getElementById('ovtitle').textContent=cards.get(id)?.title||'Session';
   document.getElementById('ov').classList.add('on');
   return true;
 }
@@ -323,11 +365,12 @@ function closeOverlay(){
   if(!document.getElementById('ov').classList.contains('on') || !canLeaveOverlay()) return;
   document.getElementById('ov').classList.remove('on');
   document.getElementById('ovframe').src='about:blank';
+  delete document.getElementById('ovframe').dataset.task;
 }
 document.getElementById('ovx').onclick=closeOverlay;
 document.getElementById('ov').addEventListener('click', function(e){ if(e.target.id==='ov') closeOverlay(); });
 var kid = null;
-function navEls(){ return Array.prototype.slice.call(document.querySelectorAll('#sesswrap [data-id], #roadwrap [data-id]')); }
+function navEls(){ return Array.from(document.querySelectorAll('#sesswrap .card:not([hidden]), #roadwrap [data-id]')); }
 function applyKfoc(){ var f=document.querySelectorAll('.kfoc'); for(var n=0;n<f.length;n++) f[n].classList.remove('kfoc'); if(kid){ var el=document.querySelector('[data-id="'+kid+'"]'); if(el) el.classList.add('kfoc'); else kid=null; } }
 function moveFoc(d){ var els=navEls(); if(!els.length) return; var idx=-1; for(var n=0;n<els.length;n++){ if(els[n].getAttribute('data-id')===kid){ idx=n; break; } } idx = idx<0 ? (d>0?0:els.length-1) : Math.max(0,Math.min(els.length-1, idx+d)); kid=els[idx].getAttribute('data-id'); applyKfoc(); els[idx].scrollIntoView({block:'nearest'}); }
 document.getElementById('khbtn').onclick=function(){ document.getElementById('kh').classList.toggle('on'); };
@@ -385,10 +428,14 @@ async function poll(){
     var r=await fetch('/api/board');
     if(!r.ok) throw new Error('HTTP '+r.status);
     var d=await r.json();
-    document.getElementById('dot').style.opacity=1;
+    document.getElementById('dot').textContent='Live';
+    document.getElementById('dot').classList.remove('offline');
     syncBoard(d);
-    setTimeout(function(){document.getElementById('dot').style.opacity=.5;},150);
-  }catch(e){ document.getElementById('dot').style.opacity=.2; }
+  }catch(e){
+    const dot=document.getElementById('dot');
+    dot.textContent='Offline';
+    dot.classList.add('offline');
+  }
   setTimeout(poll,1500);
 }
 document.addEventListener('click', function(e){

@@ -147,8 +147,8 @@ Keep it that way: no per-comment auto-send, no silent submission.
 
 | Component | Selector | Notes |
 |---|---|---|
-| Hero metric | `.hero .stat` | big tabular number + uppercase label + 3px accent bar |
-| Session card | `.card` (`.running`/`.intr`/`.dn`) | status select, spinner/badge, pchip, resume/open, `.exp` details |
+| Session search and filters | `#search`, `.filters` | match title, project, prompt or ID; filter by attention and activity |
+| Session card | `.card` (`.running`/`.intr`/`.waitq`) | project, time, name, prompt preview, status, open/resume and `.exp` details |
 | Roadmap row | `.ritem` | pchip + title + `.ractions` (start/open/notes/status/drop) |
 | Done row | `.drow` | status pill + strikethrough title + open + restore |
 | Status select | `select.st.st-<status>` | the one editable status control; colors per status |

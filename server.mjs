@@ -17,6 +17,7 @@ import { readAllEvents, fold, appendEvent, genId, isTaskId, nowTs, STATUSES, roo
 import { attach } from "./attach.mjs";
 import { parseSession, compactPrompt } from "./session-parse.mjs";
 import { commentBlock, freshPrompt } from "./prompts.mjs";
+import { describeSession } from "./session-info.mjs";
 
 const PORT = Number(process.env.TODO_BOARD_PORT || 8787);
 const HOST = "127.0.0.1";
@@ -72,7 +73,11 @@ function snapshot() {
   const events = readAllEvents();
   const board = fold(events);
   const live = {};
-  for (const t of board.tasks) { const L = terminalLink(t.id); if (L) live[t.id] = { pid: L.pid }; }
+  for (const t of board.tasks) {
+    describeSession(t);
+    const link = terminalLink(t.id);
+    if (link) live[t.id] = { pid: link.pid };
+  }
   return { rev: events.length, board, spawning: [...running], cap: MAX_SPAWN, live };
 }
 
@@ -483,6 +488,7 @@ const server = createServer(async (req, res) => {
     if (req.method === "GET" && (m = url.pathname.match(/^\/api\/task\/(t_[a-z0-9]+)$/))) {
       const events = readAllEvents();
       const t = findTask(m[1], events);
+      describeSession(t);
       return t ? json(res, 200, { rev: events.length, running: running.has(t.id), terminal: !!terminalLink(t.id), task: t }) : json(res, 404, { ok: false, error: "no such task" });
     }
     if (req.method === "GET" && (m = url.pathname.match(/^\/artifact\/(t_[a-z0-9]+)\/(a_[a-z0-9]+)$/))) return serveArtifact(req, res, m[1], m[2]);
@@ -612,23 +618,26 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="/assets/board.css">
 </head><body>
 <header>
-  <span class="mark"></span>
-  <h1>omp-board</h1>
-  <span class="dot" id="dot" title="live">&#9679;</span>
-  <span class="khint" id="khbtn" title="keyboard shortcuts">? keys</span>
-  <span class="khint" id="notifbtn" title="desktop pop-ups when a session needs you (approval prompt, question, finished turn)">&#128276; desktop alerts: off</span>
-  <span class="khint" id="idlebtn" title="also alert when a session finishes its turn and waits for your next prompt">turn-finished alerts: on</span>
-  <span id="toasts" aria-live="polite"></span>
+  <div class="mast">
+    <span class="mark" aria-hidden="true"></span><h1>omp-board</h1>
+    <span class="dot" id="dot" role="status">Connecting</span>
+    <button class="khint" id="notifbtn" title="Desktop notifications when a session needs you">Desktop alerts</button>
+    <button class="khint" id="idlebtn" title="Alert when a session finishes its turn">Turn alerts</button>
+    <button class="khint" id="khbtn" title="Keyboard shortcuts">? Keys</button>
+  </div>
 </header>
+<div id="toasts" aria-live="polite"></div>
 <main>
-  <section class="hero">
-    <div class="stat run"><span class="accent"></span><div class="num" id="h-run">0</div><div class="lbl">Running now</div></div>
-    <div class="stat sess"><span class="accent"></span><div class="num" id="h-sess">0</div><div class="lbl">Sessions</div></div>
-    <div class="stat road"><span class="accent"></span><div class="num" id="h-road">0</div><div class="lbl">Roadmap</div></div>
-    <div class="stat done"><span class="accent"></span><div class="num" id="h-done">0</div><div class="lbl">Done</div></div>
-  </section>
-
-  <div class="sec"><h2>Current sessions</h2><span class="c" id="sesscount">0</span><span class="desc">live &amp; imported omp agent work &mdash; click a card to review</span></div>
+  <div class="session-heading">
+    <h2>Sessions <span id="sesscount">0</span></h2>
+    <input id="search" type="search" placeholder="Search sessions or projects" aria-label="Search sessions, projects, prompts or IDs">
+  </div>
+  <div class="filters" aria-label="Filter sessions">
+    <button data-filter="all" aria-pressed="true">All <span id="h-sess">0</span></button>
+    <button data-filter="waiting" aria-pressed="false">Needs you <span id="h-wait">0</span></button>
+    <button data-filter="live" aria-pressed="false">In terminal <span id="h-live">0</span></button>
+    <button data-filter="running" aria-pressed="false">Running <span id="h-run">0</span></button>
+  </div>
   <div class="grid" id="sesswrap"></div>
 
   <div class="sec"><h2>Roadmap</h2><span class="c" id="roadcount">0</span><span class="desc">future work &mdash; hit &#9654; to spin up a session</span></div>
