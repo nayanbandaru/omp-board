@@ -1,4 +1,4 @@
-// Shared core for the todo board.
+// Shared core for omp-board.
 // Canonical state = fold(all events). There is no cache file — the server folds
 // live on every request. Truth lives in events/<session>.log (append-only,
 // ONE writer per file) plus artifact bodies under artifacts/<taskId>/.
@@ -6,13 +6,13 @@ import {
   readFileSync, appendFileSync, readdirSync, mkdirSync,
 } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
 // Paths are resolved lazily so tests (and workers) can point TODO_BOARD_DIR
 // at a temp dir before any call. Never cache these at import time.
 export function root() {
-  return process.env.TODO_BOARD_DIR || dirname(fileURLToPath(import.meta.url));
+  return process.env.TODO_BOARD_DIR ? resolve(process.env.TODO_BOARD_DIR) : dirname(fileURLToPath(import.meta.url));
 }
 export const eventsDir = () => join(root(), "events");
 export const artifactsDir = () => join(root(), "artifacts");
@@ -25,6 +25,7 @@ export const STATUSES = ["todo", "doing", "blocked", "done", "dropped"];
 
 export const nowTs = () => new Date().toISOString();
 export const genId = () => "t_" + randomBytes(4).toString("hex");
+export const isTaskId = (id) => typeof id === "string" && /^t_[a-z0-9]+$/.test(id);
 
 const ensureDirs = () => mkdirSync(eventsDir(), { recursive: true });
 const safeName = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, "_");
@@ -32,8 +33,9 @@ const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 // Append one event to the CALLER's own segment. One writer per file => no lock.
 export function appendEvent(sess, ev) {
+  if (!isTaskId(ev.id)) throw new Error("invalid task id");
   ensureDirs();
-  const rec = { ts: ev.ts || nowTs(), sess: String(sess), ...ev };
+  const rec = { ...ev, ts: ev.ts || nowTs(), sess: String(sess) };
   appendFileSync(join(eventsDir(), safeName(sess) + ".log"), JSON.stringify(rec) + "\n");
   return rec;
 }
@@ -50,6 +52,7 @@ export function readAllEvents() {
       if (!line) continue;
       let ev;
       try { ev = JSON.parse(line); } catch { continue; } // tolerate a torn tail line
+      if (!isTaskId(ev?.id)) continue;
       ev._file = f; ev._line = i;
       out.push(ev);
     }

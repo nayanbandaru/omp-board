@@ -106,13 +106,11 @@
   #docbody img.docimg{max-width:100%;display:block;margin:0 auto;background:#fff}
   /* agent-drawn svg: theme vars the omp svg convention expects, scoped to the figure */
   .svgw{margin:12px 0;color:var(--tx);--fg:var(--tx);--muted:var(--tx2);--border:var(--ui3);--surface:var(--bg2);--accent:var(--bl);--success:var(--gr);--warning:var(--ye);--error:var(--re);--c1:var(--bl);--c2:var(--gr);--c3:var(--ye);--c4:var(--pu);--c5:var(--cy);--c6:var(--mg)}
-  .svgw svg{display:block;max-width:100%;height:auto}
+  .svgw img{display:block;max-width:100%;height:auto}
   /* collapsibles for reasoning / tool traffic — kept out of the way */
-  details.think,details.tool{margin:9px 0;border-radius:8px;background:var(--bg);border:1px solid var(--ui2)}
-  details.think>summary,details.tool>summary{cursor:pointer;padding:6px 11px;font-size:11px;list-style:none}
+  details.think{margin:9px 0;border-radius:8px;background:var(--bg);border:1px solid var(--ui2)}
+  details.think>summary{cursor:pointer;padding:6px 11px;font-size:11px;list-style:none}
   details.think>summary{color:var(--pu);text-transform:uppercase;letter-spacing:.05em}
-  details.tool>summary{color:var(--cy);font:12px ui-monospace,Menlo,monospace}
-  details.tool .intent{color:var(--tx3)}
   details[open]>summary{border-bottom:1px solid var(--ui2);margin-bottom:2px}
   details.think .prose{padding:5px 13px 11px;color:var(--tx2);font-size:14px}
   pre.tx{margin:0;white-space:pre-wrap;word-break:break-word;font:13px/1.6 ui-monospace,Menlo,monospace;color:var(--tx2)}
@@ -127,7 +125,6 @@
   .rzr.err{color:var(--re)}.rzr .tsz{color:var(--tx3)}
   details.rzmore{margin:1px 0 4px}
   details.rzmore>summary{cursor:pointer;font-size:11px;color:var(--tx3);list-style:none;padding:2px 0}
-  pre.args{margin:0;padding:7px 13px 11px;color:var(--tx2);font:12px/1.5 ui-monospace,Menlo,monospace;max-height:240px;overflow:auto;white-space:pre-wrap}
   /* comment boxes */
   textarea.cmt{display:none;width:100%;box-sizing:border-box;margin:9px 0 2px;background:var(--bg);border:1px solid #b98aa640;border-radius:8px;color:var(--tx);font:13.5px/1.55 ui-sans-serif,system-ui,sans-serif;padding:8px 10px;resize:vertical;min-height:54px}
   textarea.cmt:focus{outline:none;border-color:var(--mg)}
@@ -144,6 +141,7 @@
   #bar.show{display:flex}
   #bar .n{font-weight:600;color:var(--hi)}#bar .est{color:var(--tx2);font-size:12px}
   #bar label{color:var(--tx);font-size:12px;display:flex;gap:5px;align-items:center;cursor:pointer}
+  #bar label:has(#compact:disabled){display:none}
   #bar .sp{margin-left:auto}
   button.send{background:var(--gr);color:var(--bg);border:0;border-radius:8px;padding:8px 15px;font-size:13px;font-weight:700;cursor:pointer}
   button.send:disabled{opacity:.5;cursor:default}

@@ -1,4 +1,4 @@
-# todo-board — shared, persistent task board for concurrent omp sessions
+# omp-board — shared, persistent task board for concurrent omp sessions
 
 A single always-on board that every omp session writes to, that you review/edit
 in a browser, and that each session reads back. Event-sourced truth, one
@@ -11,10 +11,8 @@ localhost server as the surface, one omp hook that binds each session to a task.
   attribution. Canonical state = `fold(all events)`, a pure deterministic
   field-level last-writer-wins over `ts, file, line`. There is **no cache file**;
   the server folds live on every request (cheap: a few hundred lines).
-- **We own the surface (no Lavish).** A zero-dep node HTTP server serves the
-  board app, streams state, and accepts human edits straight onto the `human`
-  segment. Dropped the Lavish dependency: no node-22 requirement, no external
-  fetch, no base64-in-prompt encoding, no single-poller constraint.
+- **Local review surface.** A zero-dependency Node HTTP server serves the
+  board, answers state polls, and records human edits on the `human` segment.
 - **The orchestration is a hook, not a daemon.** Coordination doesn't need an
   always-on brain — each session loads one omp hook that binds it to a board
   task, injects the board into its context each turn, and lets it report/attach.
@@ -39,7 +37,7 @@ localhost server as the surface, one omp hook that binds each session to a task.
 ## Files
 
 ```
-~/todo-board/
+~/omp-board/
   lib.mjs        core: paths, appendEvent, readAllEvents, fold (+ artifacts), genId
   append.mjs     session write helper: add|update|note|drop
   attach.mjs     attach an artifact (reasoning/output/log/html) to a task
@@ -55,12 +53,12 @@ localhost server as the surface, one omp hook that binds each session to a task.
 
 ## Data model
 
-Task (folded): `id, title, status, priority, owner, origin_session, notes,
-artifacts[], created, order, updated`.
+Tasks include the title, status, priority, ownership, notes, log, artifacts,
+session path, activity timestamps, waiting state and manual rank. `FIELDS`
+in `lib.mjs` defines the fields carried by `add` and `update`.
 
-- `FIELDS   = title, status, priority, owner, notes, order`
 - `STATUSES = todo, doing, blocked, done, dropped`
-- Event ops: `add | update | note | drop | attach`. `attach` records
+- Event ops: `add | update | note | log | drop | attach`. `attach` records
   `{art, kind, title, format, file, bytes}`; body is written under `artifacts/`.
 - Status-not-deletion: `done`/`dropped` stay in the log (collapsed in the UI) so
   the board is an audit trail.
@@ -93,8 +91,8 @@ id-validated (no path traversal).
 
 `hooks/pre/board.js` (loaded through the `~/.omp/agent/hooks/pre/board.js` shim) loads into every omp session and:
 
-- **binds** the session to one board task (deterministic id from the session
-  file, so a resumed session maps back — no duplicates);
+- **binds** a session to a task when launched by the board, claimed explicitly,
+  or auto-registered; a resumed session can reuse its existing card;
 - **injects** the live board into the model's context each turn
   (`before_agent_start`) — the agent sees its task, your notes, other open work;
 - **exposes** `/board status|note|task|claim|attach|done|block|list` so the agent
@@ -110,36 +108,13 @@ code dir if relocated; `TODO_BOARD_DIR` relocates the data dir.
 
 Every handler is wrapped so a board failure can never break a session.
 
-## Optional next tier — central spawner
+## Review delivery
 
-A non-LLM orchestrator (or a dedicated session) that reads the board and spawns
-`omp -p` workers per task, capturing their stdout/reasoning into artifacts.
-`omp -p` resolves credentials through omp's own AuthStorage — the board never
-sees a key. Not built yet; the hook covers the attached-agent case without it.
+Live sessions receive comments via the terminal hook. Otherwise the server
+launches `omp -p`, captures its output as an artifact and follows the resulting
+transcript. Reviews for a busy worker queue in memory until the run closes.
+Restarting the server loses pending reviews.
 
-## Planned — conversation-first transcript rendering (view-only, not built)
-
-Problem: `renderTranscript` maps one card per JSONL message, so an agent's
-`thinking`, each `tool` call, and every `toolResult` render as peer-level cards
-interleaved with the agent's actual reply — the human's conversation is shredded
-by machinery.
-
-Fix (presentational only; `session-parse.mjs` stays faithful to messages):
-- **Two layers.** A conversation *spine* (user + agent user-facing text, chat-like)
-  and a *work layer* (thinking + tool call/result) collapsed into one muted strip
-  inside each agent bubble, expandable, subordinate. Nothing removed.
-- **Grouping.** New client-side `groupExchanges(turns)`: new exchange per `user`
-  message; assistant `thinking`/`tool` blocks + trailing `toolResult` turns become
-  work items; trailing agent text after the last tool call = the spine reply,
-  interim text = work narration (the one heuristic; reversible via raw toggle).
-- **Anchors preserved.** Every fragment keeps its original `data-i`; `+ note`,
-  passage-select comments, and per-work-item notes all still resolve
-  (`w<i>` / `turn===i` unchanged). Figures move under the agent bubble.
-- **Escape hatch.** Keep `turnHtml` as a "raw turns" toggle; extend `t` to
-  expand/collapse all work strips. Rail regrouped one tick per exchange.
-- **Scope.** `server.mjs` DETAIL template only (render fns + CSS). No API change.
-- **Verify.** served-HTML byte checks + extracted-client-JS `node --check`, plus
-  `.jsonl` fixtures for: no-tool, multi-tool, error result, interleaved narration
-  — asserting correct grouping and that every original `data-i` survives.
-- **Kicker.** Ship behind the raw toggle; keep whichever rendering reads
-  better.
+`session-parse.mjs` supplies the turns for both the interactive page and static
+HTML export. The interactive page groups turns into a conversation and folds
+tool traffic into expandable panels. Comments refer to original turn indices.

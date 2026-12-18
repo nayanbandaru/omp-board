@@ -11,14 +11,15 @@
 //   format: inferred from --file extension, or --format text|md|html|json|log
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join, extname } from "node:path";
-import { appendEvent, genId, artifactsDir } from "./lib.mjs";
+import { fileURLToPath } from "node:url";
+import { appendEvent, genId, artifactsDir, isTaskId } from "./lib.mjs";
 
 const EXT = { text: "txt", md: "md", markdown: "md", html: "html", htm: "html", json: "json", log: "log", png: "png", webp: "webp", jpg: "jpg", jpeg: "jpg", gif: "gif", svg: "svg" };
 const FMT_BY_EXT = { ".md": "md", ".markdown": "md", ".html": "html", ".htm": "html", ".json": "json", ".log": "log", ".txt": "text", ".png": "png", ".webp": "webp", ".jpg": "jpg", ".jpeg": "jpg", ".gif": "gif", ".svg": "svg" };
 const IMG = new Set(["png", "webp", "jpg", "jpeg", "gif", "svg"]); // stored as raw bytes
 
 export function attach(sess, taskId, kind, title, { body, bodyBuf, format } = {}) {
-  if (!taskId) throw new Error("taskId required");
+  if (!isTaskId(taskId)) throw new Error("invalid task id");
   const fmt = format || "text";
   const art = "a_" + genId().slice(2);
   const dir = join(artifactsDir(), taskId);
@@ -57,4 +58,4 @@ function main(argv) {
   console.log(art + "  " + file);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main(process.argv.slice(2));
+if (fileURLToPath(import.meta.url) === process.argv[1]) main(process.argv.slice(2));

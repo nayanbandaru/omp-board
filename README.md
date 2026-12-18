@@ -7,8 +7,7 @@ file previews), leave review comments on any turn or highlighted passage, and
 send them back into the session.
 
 - **Zero runtime dependencies.** Plain Node `>=18`, no `npm install`. KaTeX and
-  highlight.js are vendored in `public/vendor/` (see `VERSIONS`), nothing is
-  fetched from the network.
+  highlight.js are vendored in `public/vendor/` (see `VERSIONS`); no CDN is needed.
 - **Event-sourced.** State is an append-only log in `events/`, one file per
   writer, folded on read. Concurrent sessions never clobber each other.
 - **Localhost only.** The server binds `127.0.0.1`; reach it from a laptop over
@@ -17,7 +16,7 @@ send them back into the session.
 ## Install
 
 ```sh
-git clone <this repo> ~/omp-board && cd ~/omp-board
+git clone https://github.com/nayanbandaru/omp-board.git ~/omp-board && cd ~/omp-board
 ./install.sh              # hook every omp session into the board
 ./install.sh --systemd    # ...and run the board as a systemd --user service
 node server.mjs           # or run it in the foreground instead
@@ -25,11 +24,12 @@ node server.mjs           # or run it in the foreground instead
 
 Open <http://127.0.0.1:8787>. On a remote box: `ssh -L 8787:localhost:8787 <box>`.
 
-`install.sh` writes a one-line shim at `~/.omp/agent/hooks/pre/board.js` that
+`install.sh` writes a shim at `~/.omp/agent/hooks/pre/board.js` that
 re-exports `hooks/pre/board.js` from the checkout, so `git pull` updates the
 hook with no copy step. An existing `board.js` there is moved to
-`~/.omp/agent/board.js.bak.<time>`. `./install.sh --uninstall` removes the shim
-and the service.
+`~/.omp/agent/board.js.bak.*`. `./install.sh --uninstall` removes the generated
+shim and service. Older systemd units without the installer marker are left
+alone; review and move those aside before reinstalling with `--systemd`.
 
 To give **every new omp session its own card** automatically:
 
@@ -43,7 +43,8 @@ omp reads hooks at start-up, so already-running sessions need a restart.
 ## What you get
 
 **Board** (`/`)
-- **Current sessions** as cards, plus a roadmap backlog and a done/archived list.
+- **Current sessions** as cards, plus a roadmap backlog and a list where you
+  can restore completed, dropped or archived tasks.
 - **Drag to reorder** by the ⠿ grip; the order persists.
 - **Auto-archive:** cards idle for `TODO_BOARD_ARCHIVE_DAYS` (default 3) move to
   archived, and come back by themselves if the transcript is written again.
@@ -61,6 +62,7 @@ omp reads hooks at start-up, so already-running sessions need a restart.
   `\begin{aligned}…`), highlighted code blocks with copy buttons, agent-drawn
   ```` ```svg ```` figures, pasted images, and **file chips** for local paths
   the agent mentions (click to preview the image, markdown or code).
+- The board asks before closing an overlay with unsent comments.
 - Comment on any turn or highlighted passage, then **send the batch** to the
   agent as one prompt.
 
@@ -76,6 +78,8 @@ omp reads hooks at start-up, so already-running sessions need a restart.
   by another omp process, omp writes a forked copy; the board follows that
   fork so the reply still lands in the chat. Each run's raw stdout is also kept
   as an artifact.
+- Reviews sent while a board worker is busy queue in memory. Let the queue
+  finish before restarting the server.
 - Tip: to keep one thread, close a session's terminal before reviewing it from
   the board, or start (or resume) the session after installing so it links.
 
@@ -108,8 +112,10 @@ It also injects the open backlog into each turn's context (~600 tokens).
 
 ## Security model
 
-- Binds loopback only; there is no auth beyond that, so don't expose the port.
-- HTML artifacts render in a scripts-off sandboxed iframe with a strict CSP.
+- Binds loopback only. Browser writes must come from the same origin, including
+  the port. Local programs can still access the board without authentication;
+  don't expose the port.
+- HTML artifacts render in a scripts-off sandbox with external resources blocked.
 - `/api/blob/<task>/<sha256>` serves only omp blobs that task's transcript
   references.
 - `/api/file/<task>?path=` serves a local file only if its exact path appears in
@@ -124,11 +130,12 @@ It also injects the open backlog into each turn's context (~600 tokens).
 server.mjs          HTTP server: board, task pages, review/spawn routes, archive sweep
 lib.mjs             paths, appendEvent, readAllEvents, fold
 session-parse.mjs   omp .jsonl -> turns, tokens, images, cwd
+session-render.mjs  export a transcript as standalone, script-free HTML
 prompts.mjs         prompt builders for board-launched runs
 attach.mjs          attach an artifact to a task
 append.mjs          CLI write helper (add|update|note|drop)
 show.mjs            terminal view (node show.mjs [--watch])
-smoke.mjs           concurrency + fold + artifact regression test
+smoke.mjs           concurrency, event log, artifact and HTTP regression checks
 hooks/pre/board.js  the omp hook
 public/             board + task page client; vendor/ = KaTeX, highlight.js
 install.sh          hook shim + optional systemd unit

@@ -2,10 +2,11 @@ var ID = location.pathname.split('/').pop();
 var BT = String.fromCharCode(96);
 var comments = new Map();        // cid -> {turn, quote|null, ref, text}
 var seenArt = new Set();
-var turnsLen = -1, running = false, sess = null, pendingSel = null, qid = 0;
+var sessionTag = '', running = false, terminal = false, sess = null, pendingSel = null, qid = 0;
+var titleRev = -1, savingTitle = false, reviewTimer = 0;
 var figs=[], figMap={}, figSig=''; var IMGX=/^(png|webp|jpg|jpeg|gif|svg)$/;
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
-function when(ts){ try{ return new Date(ts).toLocaleString(); }catch(e){ return ts||''; } }
+function when(ts){ const date=new Date(ts); return Number.isFinite(date.getTime()) ? date.toLocaleString() : ''; }
 function kfmt(n){ return n>=1000 ? (n/1000).toFixed(n>=10000?0:1)+'k' : String(n); }
 
 /* ---- rich rendering helpers: KaTeX math, highlighted code, inline SVG, file chips ---- */
@@ -35,19 +36,30 @@ function codeBlock(code, lang){
   return '<div class="cblk"><div class="chd"><span class="clang">'+esc(h.lang||'text')+'</span><button class="ccopy" type="button">copy</button></div>'
     + '<pre class="code"><code class="hljs">'+h.html+'</code></pre></div>';
 }
-// agent-drawn ```svg: parsed + stripped of anything active, then inlined so it
-// inherits the theme vars (--fg, --accent, --c1..) like the omp terminal render
+// Image mode isolates SVG styles, ids and scripts from the review page.
+// Copy the figure's theme variables once, since images don't inherit CSS.
+var svgTheme;
+function figureTheme(){
+  if(svgTheme) return svgTheme;
+  var probe=document.createElement('div'); probe.className='svgw';
+  document.body.appendChild(probe);
+  var css=getComputedStyle(probe);
+  svgTheme='color:'+css.color+';font:'+css.font+';';
+  for(var i=0;i<css.length;i++){
+    var k=css[i];
+    if(k.startsWith('--')) svgTheme+=k+':'+css.getPropertyValue(k)+';';
+  }
+  probe.remove();
+  return svgTheme;
+}
 function svgSafe(src){
   try{
     var doc=new DOMParser().parseFromString(src,'image/svg+xml'), root=doc.documentElement;
     if(!root || root.nodeName.toLowerCase()!=='svg' || doc.getElementsByTagName('parsererror').length) return null;
-    root.querySelectorAll('script,foreignObject,iframe,object,embed,animate,set,animateTransform,animateMotion,a').forEach(function(n){ n.remove(); });
-    var extUrl=/url\(\s*['"]?(?!#)|@import|javascript:/i;
-    root.querySelectorAll('style').forEach(function(s){ if(extUrl.test(s.textContent)) s.remove(); });
-    [root].concat([].slice.call(root.querySelectorAll('*'))).forEach(function(el){
-      [].slice.call(el.attributes).forEach(function(a){ var n=a.name.toLowerCase(), v=String(a.value).trim();
-        if(n.indexOf('on')===0 || ((n==='href'||n==='xlink:href'||n==='src') && v.charAt(0)!=='#') || extUrl.test(v)) el.removeAttribute(a.name); }); });
-    return new XMLSerializer().serializeToString(root);
+    if(!root.hasAttribute('xmlns')) root.setAttribute('xmlns','http://www.w3.org/2000/svg');
+    root.setAttribute('style',figureTheme()+(root.getAttribute('style')||''));
+    var data=encodeURIComponent(new XMLSerializer().serializeToString(root));
+    return '<img alt="SVG figure" src="data:image/svg+xml;charset=utf-8,'+data+'">';
   }catch(e){ return null; }
 }
 // local files the agent mentions: images become inline figures, everything else a chip
@@ -62,7 +74,10 @@ function fileChip(p, label){
   if(img && mdImgs.indexOf(p)<0) mdImgs.push(p);
   return '<a class="fchip'+(img?' img':'')+'" href="#" data-fpath="'+esc(p)+'" title="'+esc(p)+'"><span class="fic">'+(img?'&#128444;':'&#128196;')+'</span>'+esc(name)+'</a>';
 }
-function figTag(src, cap){ return '<figure class="fig"><img loading="lazy" src="'+esc(src)+'" alt="'+esc(cap)+'" onerror="this.closest(\'.fig\').classList.add(\'broken\')"><figcaption><span class="fcap">'+esc(cap)+'</span></figcaption></figure>'; }
+function figTag(src, cap){ return '<figure class="fig"><img loading="lazy" src="'+esc(src)+'" alt="'+esc(cap)+'"><figcaption><span class="fcap">'+esc(cap)+'</span></figcaption></figure>'; }
+document.getElementById('review').addEventListener('error',function(e){
+  if(e.target.matches('.fig img')) e.target.closest('.fig').classList.add('broken');
+},true);
 function takeImgs(){ var a=mdImgs; mdImgs=[]; return a.length ? '<div class="figs">'+a.map(function(p){ return figTag(fileUrl(p), String(p).split('/').pop()); }).join('')+'</div>' : ''; }
 function imgSrc(b){ return b.hash ? '/api/blob/'+ID+'/'+b.hash : 'data:'+b.mime+';base64,'+b.data; }
 
@@ -190,21 +205,51 @@ function md(src){
 }
 function hasTable(s){ var L=String(s).split('\n'); for(var i=0;i+1<L.length;i++){ if(L[i].indexOf('|')>=0 && /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(L[i+1]) && L[i+1].indexOf('-')>=0) return true; } return false; }
 
-function header(task){
-  document.title = task.title || 'task';
+function titleValue(h1){ return h1.textContent.trim(); }
+async function saveTitle(){
+  var h1=this, v=titleValue(h1);
+  if(!v || v===h1.dataset.saved){
+    h1.textContent=h1.dataset.saved || '(untitled)'; delete h1.dataset.unsaved; return;
+  }
+  savingTitle=true; h1.contentEditable='false';
+  try{
+    var r=await fetch('/api/edit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({edits:[{op:'update',id:ID,title:v}]})});
+    var d=await r.json();
+    if(!r.ok || !d.ok || d.applied!==1) throw new Error(d.error||'Rename failed');
+    titleRev=d.rev; h1.dataset.saved=v; delete h1.dataset.unsaved;
+    document.title=h1.textContent=v;
+  }catch(e){
+    h1.dataset.unsaved='1';
+    alert('Could not rename task: '+e.message+'. Press Enter to retry or Escape to discard.');
+  }finally{
+    savingTitle=false; h1.contentEditable='plaintext-only';
+    if(h1.dataset.unsaved && document.activeElement===document.body) h1.focus();
+  }
+}
+function header(task, rev){
   var h1=document.getElementById('title');
-  if(document.activeElement!==h1) h1.textContent = task.title || '(untitled)';
-  h1.dataset.saved = task.title || '';
-  if(!h1.dataset.wired){ h1.dataset.wired='1'; h1.contentEditable='plaintext-only'; h1.title='click to rename';
-    h1.addEventListener('keydown',function(e){ if(e.key==='Enter'){ e.preventDefault(); h1.blur(); } if(e.key==='Escape'){ h1.textContent=h1.dataset.saved; h1.blur(); } });
-    h1.addEventListener('blur',function(){ var v=h1.textContent.trim(); if(!v){ h1.textContent=h1.dataset.saved; return; } if(v===h1.dataset.saved) return; h1.dataset.saved=v; document.title=v; fetch('/api/edit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({edits:[{op:'update',id:ID,title:v}]})}).catch(function(){}); });
+  if(!savingTitle && !h1.dataset.unsaved && rev>=titleRev && document.activeElement!==h1){
+    document.title=task.title||'task';
+    h1.textContent=task.title||'(untitled)';
+    h1.dataset.saved=task.title||'';
+  }
+  if(!h1.dataset.wired){
+    h1.dataset.wired='1'; h1.contentEditable='plaintext-only'; h1.title='click to rename';
+    h1.addEventListener('focus',function(){ if(!h1.dataset.saved && !h1.dataset.unsaved) h1.textContent=''; });
+    h1.addEventListener('keydown',function(e){
+      if(e.isComposing) return;
+      if(e.key==='Escape') h1.textContent=h1.dataset.saved;
+      if(e.key==='Escape'||e.key==='Enter'){ e.preventDefault(); e.stopPropagation(); h1.blur(); }
+    });
+    h1.addEventListener('blur',saveTitle);
   }
   var extra = '';
   if(sess && sess.hasSession){ extra = '<span>ctx ~'+kfmt(sess.promptTokens||sess.tokens||0)+' tok</span>'
     + (sess.cost?'<span>$'+sess.cost.toFixed(2)+' so far</span>':'')
     + '<span>'+ (sess.turns?sess.turns.length:0) +' turns</span>'; }
   document.getElementById('meta').innerHTML =
-      '<span class="badge st-'+task.status+'">'+task.status+'</span>'
+      '<span class="badge st-'+esc(task.status)+'">'+esc(task.status)+'</span>'
+    + (terminal?'<span class="badge">in terminal</span>':'')
     + (running?'<span class="badge run">&#9211; running</span>':'')
     + (task.interrupted&&!running?'<span class="badge intr">&#9208; interrupted</span>':'')
     + '<span>p'+task.priority+'</span><span>owner: '+esc(task.owner||'-')+'</span>'+extra
@@ -216,13 +261,6 @@ function header(task){
 
 function blockHtml(b){
   if(b.t==='text') return '<div class="prose">'+md(b.text)+'</div>';
-  if(b.t==='thinking') return '<details class="think"><summary>thinking</summary><div class="prose">'+md(b.text)+'</div></details>';
-  if(b.t==='tool') return '<details class="tool"><summary>&rarr; '+esc(b.name)+(b.intent?' <span class="intent">'+esc(b.intent)+'</span>':'')+'</summary><pre class="args">'+esc(b.args||'')+'</pre></details>';
-  if(b.t==='result'){ var tx=b.text||'';
-    if(hasTable(tx)) return '<div class="prose">'+md(tx)+'</div>';
-    var long=tx.length>1400;
-    return long ? '<pre class="tx">'+esc(tx.slice(0,1400))+'</pre><details class="tool"><summary>show '+(tx.length-1400)+' more chars</summary><pre class="args">'+esc(tx.slice(1400))+'</pre></details>' : '<pre class="tx">'+esc(tx)+'</pre>';
-  }
   if(b.t==='image') return '<div class="figs">'+figTag(imgSrc(b), 'image')+'</div>';
   return '';
 }
@@ -234,44 +272,29 @@ function refOf(t){
   var tc=t.blocks.find(function(x){return x.t==='tool';}); if(tc) return 'called '+tc.name;
   return 'agent';
 }
-function selCards(i){
-  var cards='';
-  comments.forEach(function(c,cid){ if(c.quote!=null && c.turn===i){
-    cards += '<div class="qc" data-cid="'+cid+'"><div class="qtxt">'+esc(c.quote)+'</div>'
-      + '<textarea class="cmt show" data-q="'+cid+'" placeholder="comment on this passage — sent to the agent">'+esc(c.text)+'</textarea>'
-      + '<span class="qcx" data-x="'+cid+'">&times; remove</span></div>';
-  } });
-  return cards;
+function quoteCard(c,cid){
+  return '<div class="qc" data-cid="'+cid+'"><div class="qtxt">'+esc(c.quote)+'</div>'
+    + '<textarea class="cmt show" data-q="'+cid+'" placeholder="comment on this passage — sent to the agent">'+esc(c.text)+'</textarea>'
+    + '<span class="qcx" data-x="'+cid+'">&times; remove</span></div>';
 }
-function turnHtml(t){
-  var i=t.i, roleCls=t.role, isTR=(t.role==='toolResult');
-  var err = (isTR && t.blocks[0] && t.blocks[0].isError) ? ' err':'';
-  var label = isTR ? (t.blocks[0]&&t.blocks[0].isError?'tool error':'tool result') : t.role;
-  var meta = isTR ? (t.blocks[0]&&t.blocks[0].toolName||'') : (t.model||'');
-  var wc = comments.get('w'+i); var hasSel=false; comments.forEach(function(c){ if(c.quote!=null && c.turn===i) hasSel=true; });
-  var has = !!wc || hasSel;
-  // conversation-first: the turn leads with its OUTPUT; the agent's reasoning is
-  // consolidated behind ONE per-turn reveal instead of spilling inline.
-  var think = t.blocks.filter(function(b){ return b.t==='thinking' && String(b.text||'').trim(); });
-  var rest = t.blocks.filter(function(b){ return b.t!=='thinking'; });
-  mdImgs=[]; var body = rest.map(blockHtml).join('') + takeImgs();
-  if(think.length){
-    var rz = think.map(function(b){ return md(b.text); }).join('<hr style="border:0;border-top:1px solid var(--ui2);margin:9px 0">');
-    body = '<details class="think"><summary>&#129504; reasoning'+(think.length>1?' &middot; '+think.length+' steps':'')+'</summary><div class="prose">'+rz+'</div></details>' + body;
-  }
-  if(isTR){ var sz=(t.blocks[0]&&t.blocks[0].text)?t.blocks[0].text.length:0; var szl=sz>999?((Math.round(sz/100)/10)+'k chars'):(sz+' chars'); body='<details class="tres"'+(err?' open':'')+'><summary>&#9656; output <span class="tsz">'+szl+'</span></summary>'+body+'</details>'; }
-  return '<div class="turn '+roleCls+(has?' hascmt':'')+(isTR?' tr':'')+'" data-i="'+i+'">'
-    + '<div class="rh"><span class="role '+roleCls+err+'">'+esc(label)+'</span><span class="ts">'+esc(meta)+'</span>'
+function turnHtml(g){
+  var i=g.i, user=g.kind==='user', role=user?'user':'assistant';
+  var wc=comments.get('w'+i), quotes='';
+  comments.forEach(function(c,cid){ if(c.quote!=null && c.turn===i) quotes+=quoteCard(c,cid); });
+  mdImgs=[];
+  var body=user ? g.turn.blocks.map(blockHtml).join('')+takeImgs() : responseBody(g);
+  return '<div class="turn '+role+(wc||quotes?' hascmt':'')+'" data-i="'+i+'">'
+    + '<div class="rh"><span class="role '+role+'">'+(user?'user':'agent')+'</span><span class="ts">'+esc(user?g.turn.model:g.model)+'</span>'
     + '<span class="sp"></span><span class="cbtn'+(wc?' on':'')+'" data-c="'+i+'">'+(wc?'&#9998; note':'+ note')+'</span></div>'
-    + '<div class="bd">'+body+selCards(i)+figHtml(i)
-    + '<textarea class="cmt'+(wc?' show':'')+'" data-ta="'+i+'" placeholder="note on this whole turn — sent to the agent as feedback">'+(wc?esc(wc.text):'')+'</textarea></div></div>';
+    + '<div class="bd">'+body+quotes+figHtml(i)
+    + '<textarea class="cmt'+(wc?' show':'')+'" data-ta="'+i+'" placeholder="note on this whole '+(user?'turn':'exchange')+' — sent to the agent as feedback">'+(wc?esc(wc.text):'')+'</textarea></div></div>';
 }
 var curGroups=[];
 function buildGroups(){
   var g=[], cur=null;
   (sess&&sess.turns?sess.turns:[]).forEach(function(t){
     if(t.role==='user'){ g.push({kind:'user', i:t.i, ts:t.ts||'', turn:t}); cur=null; return; }
-    if(!cur){ cur={kind:'resp', i:t.i, _last:t.i, ts:t.ts||'', model:'', outputs:[], steps:[], images:[]}; g.push(cur); }
+    if(!cur){ cur={kind:'resp', i:t.i, first:t.i, _last:t.i, ts:t.ts||'', model:'', outputs:[], steps:[], images:[]}; g.push(cur); }
     cur._last=t.i;
     if(t.role==='toolResult'){ var b=(t.blocks&&t.blocks[0])||{}; cur.steps.push({t:'result', name:b.toolName||'', text:b.text||'', isError:!!b.isError});
       (t.blocks||[]).forEach(function(x){ if(x.t==='image') cur.images.push({src:imgSrc(x), cap:(b.toolName||'tool')+' image'}); }); }
@@ -282,7 +305,13 @@ function buildGroups(){
         else cur.steps.push({t:'other', block:b});
       }); }
   });
-  g.forEach(function(n){ if(n.kind==='resp' && !n.outputs.length) n.i=n._last; });
+  g.forEach(function(n){
+    if(n.kind!=='resp') return;
+    if(!n.outputs.length) n.i=n._last;
+    // A new tool result or reply can move the exchange's last turn. Keep
+    // existing drafts attached to the turn the reviewer actually saw.
+    comments.forEach(function(c){ if(c.turn>=n.first && c.turn<=n._last) n.i=c.turn; });
+  });
   return g;
 }
 function stepHtml(s){
@@ -298,54 +327,98 @@ function stepHtml(s){
   if(s.t==='other') return blockHtml(s.block);
   return '';
 }
-function respHtml(g){
-  var i=g.i;
-  var wc=comments.get('w'+i); var hasSel=false; comments.forEach(function(c){ if(c.quote!=null && c.turn===i) hasSel=true; });
-  var has=!!wc||hasSel;
-  mdImgs=[];
+function responseBody(g){
   var out=g.outputs.map(function(tx){ return '<div class="prose">'+md(tx)+'</div>'; }).join('') + takeImgs();
   if(g.images && g.images.length) out += '<div class="figs">'+g.images.map(function(im){ return figTag(im.src, im.cap); }).join('')+'</div>';
   var steps='';
   if(g.steps.length){ var inner=g.steps.map(stepHtml).join(''); steps='<details class="think rz"><summary>&#129504; reasoning <span class="rzn">'+g.steps.length+' step'+(g.steps.length===1?'':'s')+'</span></summary><div class="rzbody">'+inner+'</div></details>'; }
   var body=steps+out; if(!out&&!steps) body='<div class="prose" style="color:var(--tx3)">(no textual output)</div>';
-  return '<div class="turn assistant'+(has?' hascmt':'')+'" data-i="'+i+'">'
-    + '<div class="rh"><span class="role assistant">agent</span><span class="ts">'+esc(g.model||'')+'</span>'
-    + '<span class="sp"></span><span class="cbtn'+(wc?' on':'')+'" data-c="'+i+'">'+(wc?'&#9998; note':'+ note')+'</span></div>'
-    + '<div class="bd">'+body+selCards(i)+figHtml(i)
-    + '<textarea class="cmt'+(wc?' show':'')+'" data-ta="'+i+'" placeholder="note on this exchange — sent to the agent as feedback">'+(wc?esc(wc.text):'')+'</textarea></div></div>';
+  return body;
 }
 
 function renderTranscript(){
   var r = document.getElementById('review');
   if(!sess || !sess.hasSession){
+    curGroups=[]; renderRail();
     r.innerHTML = '<h2 class="sec">session</h2><div id="imp">No omp session attached to this task.'
       + '<input id="imppath" placeholder="~/.omp/agent/sessions/&lt;dir&gt;/&lt;session&gt;.jsonl (absolute path)" spellcheck="false">'
       + '<button id="impgo">Attach &amp; review</button> <span id="impmsg"></span></div>';
     document.getElementById('impgo').onclick = doImport;
     return;
   }
+  var expanded=new Map();
+  r.querySelectorAll('details.rz').forEach(function(el){
+    expanded.set(+el.closest('.turn').dataset.i,el.open);
+  });
   curGroups = buildGroups();
   figMap = assignFigs(curGroups);
   r.innerHTML = '<h2 class="sec">transcript <span class="hint">select any text to comment on a passage, or + note a whole exchange &middot; then Done</span></h2>'
-    + curGroups.map(function(g){ return g.kind==='user' ? turnHtml(g.turn) : respHtml(g); }).join('');
+    + curGroups.map(turnHtml).join('');
+  if(kidx>=0) kidx=nearestId(kidx);
   applyKfoc(); renderRail(); applyTools();
-  var fim=document.querySelectorAll('.fig img'); for(var n=0;n<fim.length;n++) fim[n].onerror=function(){ var f=this.closest('.fig'); if(f) f.classList.add('broken'); };
+  r.querySelectorAll('details.rz').forEach(function(el){
+    var i=+el.closest('.turn').dataset.i;
+    if(expanded.has(i)) el.open=expanded.get(i);
+  });
 }
 
 async function doImport(){
   var p = document.getElementById('imppath').value.trim();
-  var msg = document.getElementById('impmsg'); msg.textContent='attaching…';
+  var msg = document.getElementById('impmsg'), btn=document.getElementById('impgo');
+  btn.disabled=true; msg.textContent='attaching…';
   try{ var res = await (await fetch('/api/import-session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:ID,path:p})})).json();
-    if(res.ok){ await loadSession(); renderTranscript(); toBottom(); } else msg.textContent = res.error||'failed';
-  }catch(e){ msg.textContent='error: '+e.message; }
+    if(res.ok){ msg.textContent='attached — loading transcript…'; }
+    else { msg.textContent=res.error||'failed'; btn.disabled=false; }
+  }catch(e){ msg.textContent='error: '+e.message; btn.disabled=false; }
 }
 
 /* ---- comment interactions ---- */
-function liveComments(){ var a=[]; comments.forEach(function(c){ if(String(c.text||'').trim()) a.push(c); }); return a; }
+function hasDrafts(){
+  var h1=document.getElementById('title');
+  if(savingTitle || h1.dataset.unsaved || (document.activeElement===h1 && titleValue(h1)!==h1.dataset.saved)) return true;
+  for(var c of comments.values()) if(c.text.trim()) return true;
+  for(var ta of document.querySelectorAll('.artreply textarea')) if(ta.value.trim()) return true;
+  return false;
+}
+function guardDrafts(e){ if(hasDrafts()){ e.preventDefault(); e.returnValue=true; } }
+window.addEventListener('beforeunload',guardDrafts);
+// Called by the surrounding board before it hides or replaces the iframe.
+function confirmDiscard(){
+  if(hasDrafts() && !confirm('Leave this task and discard unsaved changes?')) return false;
+  window.removeEventListener('beforeunload',guardDrafts);
+  return true;
+}
+function syncCommentMark(card){
+  var whole=comments.has('w'+card.dataset.i), btn=card.querySelector('.cbtn');
+  card.classList.toggle('hascmt',whole || !!card.querySelector('.qc'));
+  btn.classList.toggle('on',whole);
+  btn.innerHTML=whole?'&#9998; note':'+ note';
+}
+function removeComment(cid){
+  var c=comments.get(cid), card=document.querySelector('.turn[data-i="'+c.turn+'"]');
+  comments.delete(cid);
+  if(c.quote!=null) card.querySelector('.qc[data-cid="'+cid+'"]').remove();
+  else {
+    var ta=card.querySelector('textarea[data-ta]'); ta.value='';
+    ta.blur(); ta.classList.remove('show');
+  }
+  syncCommentMark(card);
+}
+function commentQuote(cid,turn,quote){
+  var card=document.querySelector('.turn[data-i="'+turn+'"]');
+  if(!comments.has(cid)){
+    var c={turn:turn,quote:quote,ref:refOf(sess.turns[turn]),text:''};
+    comments.set(cid,c);
+    card.querySelector('textarea[data-ta]').insertAdjacentHTML('beforebegin',quoteCard(c,cid));
+    syncCommentMark(card);
+  }
+  var ta=document.querySelector('textarea[data-q="'+cid+'"]');
+  ta.scrollIntoView({block:'center'}); ta.focus();
+}
 
 document.addEventListener('click', function(e){
   var x = e.target.closest && e.target.closest('.qcx');
-  if(x){ var cid=x.getAttribute('data-x'); comments.delete(cid); var card=x.closest('.qc'); if(card) card.remove(); updateBar(); return; }
+  if(x){ removeComment(x.dataset.x); updateBar(); return; }
   var c = e.target.closest && e.target.closest('.cbtn'); if(!c) return;
   var i = c.getAttribute('data-c');
   var ta = document.querySelector('textarea[data-ta="'+i+'"]');
@@ -359,10 +432,9 @@ document.addEventListener('input', function(e){
   } else {
     var i = +e.target.getAttribute('data-ta'), key='w'+i;
     if(v) comments.set(key, {turn:i, quote:null, ref:refOf(sess.turns[i]), text:val}); else comments.delete(key);
-    var card = e.target.closest('.turn'), btn = card.querySelector('.cbtn');
-    if(v){ card.classList.add('hascmt'); btn.classList.add('on'); btn.innerHTML='&#9998; note'; }
-    else { card.classList.remove('hascmt'); btn.classList.remove('on'); btn.innerHTML='+ note'; }
+    syncCommentMark(e.target.closest('.turn'));
   }
+  if(!document.getElementById('send').disabled) document.getElementById('barmsg').textContent='';
   updateBar();
 });
 
@@ -371,12 +443,13 @@ document.addEventListener('mouseup', function(e){
   var selbtn = document.getElementById('selbtn');
   if(selbtn.contains(e.target)) return;
   setTimeout(function(){
+    pendingSel=null;
     var s = window.getSelection(); var txt = String(s).replace(/\s+/g,' ').trim();
     if(!txt || txt.length<2){ selbtn.style.display='none'; return; }
     var a = s.anchorNode; var el = a ? (a.nodeType===1?a:a.parentElement) : null;
     var turn = el && el.closest ? el.closest('.turn') : null;
     var bd = turn ? turn.querySelector('.bd') : null;
-    if(!turn || !bd || !bd.contains(el) || el.closest('textarea') || el.closest('.qc')){ selbtn.style.display='none'; return; }
+    if(!turn || !bd || !bd.contains(el) || !bd.contains(s.focusNode) || el.closest('textarea,.qc')){ selbtn.style.display='none'; return; }
     pendingSel = { turn:+turn.getAttribute('data-i'), quote: txt.slice(0,300) };
     selbtn.style.left = Math.max(8, Math.min(e.clientX, window.innerWidth-130))+'px';
     selbtn.style.top = (e.clientY+14)+'px';
@@ -386,33 +459,45 @@ document.addEventListener('mouseup', function(e){
 document.getElementById('selbtn').onclick = function(){
   if(!pendingSel) return;
   var cid = 'q'+(++qid);
-  comments.set(cid, { turn:pendingSel.turn, quote:pendingSel.quote, ref:refOf(sess.turns[pendingSel.turn]), text:'' });
-  this.style.display='none'; try{ window.getSelection().removeAllRanges(); }catch(e){}
-  renderTranscript(); updateBar();
-  var ta = document.querySelector('textarea[data-q="'+cid+'"]'); if(ta){ ta.scrollIntoView({block:'center'}); ta.focus(); }
+  commentQuote(cid,pendingSel.turn,pendingSel.quote);
+  pendingSel=null; this.style.display='none'; window.getSelection().removeAllRanges();
 };
 
 function updateBar(){
-  var n = liveComments().length;
+  var n=0; comments.forEach(function(c){ if(c.text.trim()) n++; });
   var bar = document.getElementById('bar');
-  bar.classList.toggle('show', n>0);
+  bar.classList.toggle('show', n>0 || !!reviewTimer);
   document.getElementById('barn').textContent = n+' comment'+(n===1?'':'s');
-  var compact = document.getElementById('compact').checked;
+  var compact=document.getElementById('compact');
+  compact.disabled=terminal;
   var tok = (sess && (sess.promptTokens||sess.tokens)) || 0;
-  document.getElementById('barest').textContent = compact
-    ? 'compact resume — small prefill (summary + comments)'
+  document.getElementById('barest').textContent = terminal
+    ? 'delivers to your open terminal session'
+    : compact.checked ? 'compact resume — recent context + comments'
     : 'full resume — re-prefills ~'+kfmt(tok)+' tokens (cold)';
 }
 document.getElementById('compact').addEventListener('change', updateBar);
 
 document.getElementById('send').onclick = async function(){
-  var live = liveComments(); if(!live.length) return;
+  if(sessionConflict){ document.getElementById('barmsg').textContent='Transcript changed. Copy and clear your draft comments to reload.'; return; }
+  var sent=new Map();
+  comments.forEach(function(c,cid){ if(c.text.trim()) sent.set(cid,{turn:c.turn,ref:c.ref,text:c.text,quote:c.quote||undefined}); });
+  if(!sent.size) return;
+  clearTimeout(reviewTimer); reviewTimer=0;
   var btn=this; btn.disabled=true; var msg=document.getElementById('barmsg'); msg.textContent='sending…';
-  var list = live.map(function(c){ return {turn:c.turn, ref:c.ref, text:c.text, quote:c.quote||undefined}; });
-  var compact = document.getElementById('compact').checked;
+  var list=Array.from(sent.values());
+  var compact=!terminal && document.getElementById('compact').checked;
   try{
     var res = await (await fetch('/api/review',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:ID,comments:list,compact:compact})})).json();
-    if(res.ok){ comments.clear(); renderTranscript(); updateBar(); msg.textContent = res.delivered==='terminal' ? 'sent into your terminal session (pid '+res.pid+'); the reply lands here as it streams' : res.queued ? 'queued — runs after the current session finishes' : 'sent — agent is resuming…'; }
+    if(res.ok){
+      sent.forEach(function(c,cid){
+        var draft=comments.get(cid);
+        if(draft && draft.turn===c.turn && draft.text===c.text) removeComment(cid);
+      });
+      msg.textContent = res.delivered==='terminal' ? 'sent to your terminal session (pid '+res.pid+')' : res.queued ? 'queued — runs after the current session finishes' : 'sent — agent is resuming…';
+      reviewTimer=setTimeout(function(){ reviewTimer=0; msg.textContent=''; updateBar(); },4000);
+      updateBar();
+    }
     else { msg.textContent = res.error || 'failed'; }
   }catch(e){ msg.textContent='error: '+e.message; }
   btn.disabled=false;
@@ -430,12 +515,26 @@ function setFocus(i, scroll){ var ids=idxList(); if(!ids.length){ kidx=-1; retur
 function focusTurn(i){ setFocus(i, true); }
 function stepFocus(dir){ var ids=idxList(); if(!ids.length) return; var cur=kidx<0?activeTurn():kidx; cur=nearestId(cur); var pos=ids.indexOf(cur); if(pos<0) pos=0; pos=Math.max(0,Math.min(ids.length-1,pos+dir)); focusTurn(ids[pos]); }
 function renderRail(){ var list=document.getElementById('raillist'); if(!list) return; if(!curGroups.length){ list.innerHTML=''; return; } list.innerHTML = curGroups.map(function(g){ var cls,ref,er=''; if(g.kind==='user'){ cls='user'; ref=refOf(g.turn); } else { cls='assistant'; er=g.steps.some(function(s){return s.t==='result'&&s.isError;})?' err':''; ref=g.outputs.length?('says: '+String(g.outputs[0]).replace(/\s+/g,' ').slice(0,44)):(g.steps.length?('worked · '+g.steps.length+' steps'):'agent'); } return '<button class="rrow '+cls+er+'" data-j="'+g.i+'" title="'+esc(ref)+'"><span class="rdot"></span><span class="rnum">'+g.i+'</span><span class="rref">'+esc(ref)+'</span></button>'; }).join(''); railSync(); }
-function assignFigs(groups){ var map={}; if(!groups||!groups.length||!figs.length) return map; for(var k=0;k<figs.length;k++){ var f=figs[k]; var idx=groups.length-1; if(f.ts){ for(var n=0;n<groups.length;n++){ if(groups[n].ts && groups[n].ts<=f.ts) idx=n; } } var node=groups[idx]; if(!node) continue; (map[node.i]=map[node.i]||[]).push(f); } return map; }
+function assignFigs(groups){
+  var map={};
+  if(!groups.length) return map;
+  figs.forEach(function(f){
+    var ts=Date.parse(f.ts), idx=groups.length-1;
+    if(Number.isFinite(ts)){
+      for(var n=0;n<groups.length;n++){
+        var start=groups[n].ts;
+        if(start && (typeof start==='number'?start:Date.parse(start))<=ts) idx=n;
+      }
+    }
+    var i=groups[idx].i;
+    (map[i]=map[i]||[]).push(f);
+  });
+  return map;
+}
 function figHtml(i){ var fs=figMap[i]; if(!fs||!fs.length) return ''; return '<div class="figs">'+fs.map(function(f){ var u='/artifact/'+ID+'/'+f.art; var cap=esc(f.title||'figure'); return '<figure class="fig" data-fa="'+f.art+'"><img loading="lazy" src="'+u+'" alt="'+cap+'"><figcaption><span class="fcap">'+cap+'</span><button class="figc" data-ff="'+i+'" data-fart="'+f.art+'" data-fn="'+cap+'">&#128172; comment</button></figcaption></figure>'; }).join('')+'</div>'; }
-function commentFigure(turn, art, name){ var cid='fig_'+art; if(!comments.get(cid)) comments.set(cid, { turn:turn, quote:'figure: '+name, ref:(sess.turns[turn]?refOf(sess.turns[turn]):'figure'), text:'' }); renderTranscript(); updateBar(); var ta=document.querySelector('textarea[data-q="'+cid+'"]'); if(ta){ ta.scrollIntoView({block:'center'}); ta.focus(); } }
 document.addEventListener('click', function(e){
   if(e.target && e.target.matches && e.target.matches('.fig img')){ document.getElementById('lbimg').src=e.target.src; document.getElementById('lb').classList.add('on'); return; }
-  var fc=e.target.closest?e.target.closest('.figc'):null; if(fc){ e.preventDefault(); commentFigure(+fc.getAttribute('data-ff'), fc.getAttribute('data-fart'), fc.getAttribute('data-fn')); }
+  var fc=e.target.closest?e.target.closest('.figc'):null; if(fc){ e.preventDefault(); commentQuote('fig_'+fc.dataset.fart,+fc.dataset.ff,'figure: '+fc.dataset.fn); }
 });
 document.getElementById('lb').addEventListener('click', function(){ this.classList.remove('on'); });
 /* keep focus on the turn you are actually looking at, so c never jumps elsewhere */
@@ -472,6 +571,7 @@ try{ if(localStorage.getItem('tb_tools')==='1') toolsOpen=true; }catch(_){}
 document.getElementById('khbtn').onclick=function(){ document.getElementById('kh').classList.toggle('on'); };
 document.getElementById('kh').addEventListener('click', function(){ this.classList.remove('on'); });
 document.addEventListener('keydown', function(e){
+  if(e.isComposing || document.querySelector('dialog[open]')) return;
   if((e.metaKey||e.ctrlKey) && e.key==='Enter'){ if(document.getElementById('bar').classList.contains('show')){ e.preventDefault(); document.getElementById('send').click(); } return; }
   var ae=document.activeElement;
   if(ae && (ae.matches('textarea,input') || ae.isContentEditable)){ if(e.key==='Escape') ae.blur(); return; }
@@ -483,13 +583,51 @@ document.addEventListener('keydown', function(e){
   else if(e.key==='c'){ e.preventDefault(); if(kidx<0) kidx=activeTurn(); if(kidx>=0){ applyKfoc(); railSync(); var ta=document.querySelector('textarea[data-ta="'+kidx+'"]'); if(ta){ ta.classList.add('show'); ta.scrollIntoView({block:'center'}); ta.focus({preventScroll:true}); } } }
   else if(e.key==='m'){ e.preventDefault(); railMin(!document.body.classList.contains('rail-min')); }
   else if(e.key==='t'){ e.preventDefault(); setTools(!toolsOpen); }
-  else if(e.key==='Escape'){ document.getElementById('kh').classList.remove('on'); document.getElementById('lb').classList.remove('on'); }
+  else if(e.key==='Escape'){
+    var popup=document.querySelector('#kh.on,#lb.on');
+    if(popup) popup.classList.remove('on');
+    else if(pendingSel){ pendingSel=null; document.getElementById('selbtn').style.display='none'; }
+    else if(window.frameElement && window.frameElement.id==='ovframe') window.parent.closeOverlay();
+  }
   else if(e.key==='?'){ e.preventDefault(); document.getElementById('kh').classList.toggle('on'); }
 });
 
-async function loadSession(){
-  try{ sess = await (await fetch('/api/session/'+ID)).json(); running = !!sess.running; }
-  catch(e){ sess = {hasSession:false}; }
+function editingTranscript(){
+  var selection=window.getSelection();
+  return document.activeElement.matches('textarea.cmt') || pendingSel ||
+    (selection && !selection.isCollapsed && document.getElementById('review').contains(selection.anchorNode));
+}
+var sessionConflict=false;
+// Revalidate even an idle transcript: an external writer can replace the
+// file without changing the task, run state or number of turns.
+async function loadSession(path){
+  var next={hasSession:false}, tag='';
+  if(path){
+    var r=await fetch('/api/session/'+ID,{headers:sessionTag?{'If-None-Match':sessionTag}:{}});
+    if(r.status===304){ sessionConflict=false; return false; }
+    if(!r.ok) throw new Error('Transcript: HTTP '+r.status);
+    tag=r.headers.get('etag')||'';
+    if(tag && tag===sessionTag){ sessionConflict=false; return false; }
+    next=await r.json();
+  }
+  sessionConflict=false;
+  if(sess && !sess.hasSession && !next.hasSession) return false;
+  if(editingTranscript()) return false;
+  if(sess && sess.hasSession && comments.size){
+    var obsolete=[];
+    for(var [cid,c] of comments){
+      var before=sess.turns[c.turn], after=next.hasSession && next.turns[c.turn];
+      if(after && before.role===after.role && before.ts===after.ts && (before.ts || refOf(before)===refOf(after))) continue;
+      if(c.text.trim()){
+        sessionConflict=true;
+        throw new Error('Transcript changed. Copy and clear your draft comments to reload.');
+      }
+      obsolete.push(cid);
+    }
+    obsolete.forEach(function(cid){ comments.delete(cid); });
+  }
+  sess=next; sessionTag=tag;
+  return true;
 }
 
 /* ---- captured responses (modal) ---- */
@@ -540,11 +678,14 @@ async function sendArtReply(btn){
   var text=String(ta.value||'').trim(); if(!text){ msg.textContent='write a reply first'; return; }
   var m=artMeta[art]||{}; var lastTurn=(sess&&sess.turns&&sess.turns.length)?sess.turns.length-1:0;
   var comment={turn:lastTurn, ref:'re: '+(m.title||'artifact'), quote:'artifact: '+(m.title||art), text:text};
-  var compact=document.getElementById('compact').checked;
-  btn.disabled=true; msg.textContent='sending&#8230;';
+  var compact=!terminal && document.getElementById('compact').checked;
+  btn.disabled=true; msg.textContent='sending…';
   try{
     var res=await (await fetch('/api/review',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:ID,comments:[comment],compact:compact})})).json();
-    if(res.ok){ ta.value=''; box.hidden=true; msg.textContent = res.delivered==='terminal' ? 'sent into your terminal session' : 'sent — agent resuming…'; }
+    if(res.ok){
+      if(ta.value.trim()===text) ta.value='';
+      msg.textContent=res.delivered==='terminal'?'sent to terminal':res.queued?'queued':'sent — agent resuming…';
+    }
     else { msg.textContent=res.error||'failed'; }
   }catch(e){ msg.textContent='error: '+e.message; }
   btn.disabled=false;
@@ -581,28 +722,31 @@ function atBottom(){ return (window.innerHeight+window.scrollY) >= document.body
 function toBottom(){ window.scrollTo(0, document.body.scrollHeight); }
 var firstScroll=false;
 
-var lastRunning=false, loadedOnce=false;
+var transcriptDirty=false;
 async function tick(){
   try{
     var r = await fetch('/api/task/'+ID);
     if(r.status===404){ document.getElementById('title').textContent='(no such task)'; return; }
-    var d = await r.json();
-    running = !!d.running;
-    if(!loadedOnce || running || lastRunning || d.terminal){ await loadSession(); loadedOnce = true; }
-    header(d.task);
-    var len = sess && sess.hasSession ? sess.turns.length : -1;
-    if(len !== turnsLen){
-      var pinned = atBottom();
-      turnsLen = len; renderTranscript(); updateBar();
-      if(!firstScroll || (running && pinned)){ toBottom(); firstScroll = true; }
+    if(!r.ok) throw new Error('Task: HTTP '+r.status);
+    var d=await r.json();
+    var following=running || terminal || d.running || d.terminal;
+    running=!!d.running; terminal=!!d.terminal;
+    if(!editingTranscript() && await loadSession(d.task.session)) transcriptDirty=true;
+    header(d.task,d.rev);
+    var arts=d.task.artifacts||[];
+    var imgs=arts.filter(function(a){ return IMGX.test(a.format||''); });
+    var fsig=imgs.map(function(a){ return a.art; }).join(',');
+    if(fsig!==figSig){ figs=imgs; figSig=fsig; if(sess && sess.hasSession) transcriptDirty=true; }
+    if(transcriptDirty && !editingTranscript()){
+      var pinned=atBottom();
+      renderTranscript(); transcriptDirty=false;
+      if(sess.hasSession && (!firstScroll || (following && pinned))){ toBottom(); firstScroll=true; }
     }
-    lastRunning = running;
-    var arts = d.task.artifacts||[];
-    var imgs = arts.filter(function(a){ return IMGX.test(a.format||''); });
-    var fsig = imgs.map(function(a){ return a.art; }).join(',');
-    if(fsig!==figSig){ figs=imgs; figSig=fsig; if(sess&&sess.hasSession) renderTranscript(); }
+    updateBar();
     for(var i=0;i<arts.length;i++){ if(!IMGX.test(arts[i].format||'')) await addArtifact(arts[i]); }
-  }catch(e){}
+  }catch(e){
+    document.getElementById('meta').textContent='Refresh failed: '+e.message;
+  }
   setTimeout(tick, running ? 1500 : 2500);
 }
 tick();

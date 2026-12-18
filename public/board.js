@@ -1,14 +1,44 @@
 const STATUSES = window.__BOOT__.statuses;
 const RANK = Object.fromEntries(STATUSES.map((s,i)=>[s,i]));
-let rev = -1, focusHold = false, SPAWNING = new Set(), lastSpawnKey = "", LIVE = {};
+const boardTitle = document.title;
+let rev = -1, SPAWNING = new Set(), lastSpawnKey = "", LIVE = {};
+let repaint = false, pendingEdits = 0, writes = Promise.resolve();
+
+// All three board endpoints return snapshots. Alerts must still update when
+// a field is in use, but replacing the cards would destroy the active editor.
+function syncBoard(d){
+  if(!d.board || d.rev<rev) return;
+  var key=(d.spawning||[]).join(',')+'|'+JSON.stringify(d.live||{});
+  if(d.rev!==rev || key!==lastSpawnKey){
+    rev=d.rev; lastSpawnKey=key;
+    SPAWNING=new Set(d.spawning||[]); LIVE=d.live||{};
+    checkWaits(d.board.tasks);
+    repaint=true;
+  }
+  if(!repaint || pendingEdits || drag || document.querySelector('[data-unsaved], [data-id] :is(input,textarea,select,[contenteditable]):focus')) return;
+  paint(d.board);
+  repaint=false;
+}
 
 async function post(edits){
-  const r = await fetch('/api/edit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({edits})});
-  const d = await r.json(); if(d && d.board){ rev = d.rev; SPAWNING = new Set(d.spawning||[]); LIVE = d.live||{}; paint(d.board); } return d;
+  pendingEdits++;
+  // Keep successive blurs in submission order, even over a slow tunnel.
+  var request=writes.then(async function(){
+    const r=await fetch('/api/edit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({edits})});
+    const d=await r.json();
+    if(!r.ok || !d.ok || d.applied!==edits.length) throw new Error(d.error||'Not all edits were saved');
+    return d;
+  });
+  writes=request.then(function(){ return true; },function(){ repaint=true; return false; });
+  try{ var d=await request; }
+  catch(e){ alert('Could not save: '+e.message); return false; }
+  finally{ pendingEdits--; }
+  syncBoard(d);
+  return true;
 }
 function edit(e){ return post([e]); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
-function isSess(t){ return !!t.session || t.status==='doing' || SPAWNING.has(t.id) || (t.artifacts&&t.artifacts.length>0); }
+function isSess(t){ return !!t.session || !!LIVE[t.id] || t.status==='doing' || SPAWNING.has(t.id) || (t.artifacts&&t.artifacts.length>0); }
 function sidOf(t){ var s=String(t.session||t.origin_session||''); s=s.split('/').pop(); return s.length>36? s.slice(0,16)+'\u2026'+s.slice(-15): s; }
 // omp accepts an id prefix for --resume; ids are UUIDv7, whose first 12 hex
 // digits are the creation time in ms, so 13 chars (with the dash) stay unique.
@@ -17,11 +47,11 @@ function stSel(t){ return '<select class="st st-'+t.status+'" title="status">'+S
 function prioSel(t){ return '<select class="prio" title="priority">'+[0,1,2,3].map(function(p){return '<option '+(p===t.priority?'selected':'')+' value="'+p+'">p'+p+'</option>';}).join('')+'</select>'; }
 
 function sessCard(t){
-  var run=SPAWNING.has(t.id), dn=(t.status==='done'||t.status==='dropped');
+  var run=SPAWNING.has(t.id);
   var nart=(t.artifacts&&t.artifacts.length)||0;
   var intr=(t.interrupted&&!run);
   var wt=WAIT[t.waiting];
-  return '<article class="card'+(run?' running':'')+(intr?' intr':'')+(dn?' dn':'')+(wt&&wt.urgent?' waitq':'')+'" data-id="'+t.id+'">'
+  return '<article class="card'+(run?' running':'')+(intr?' intr':'')+(wt&&wt.urgent?' waitq':'')+'" data-id="'+esc(t.id)+'">'
     + '<div class="ctop"><span class="grip" title="drag to reorder">&#10303;</span>'+stSel(t)
       + (run?'<span class="spin" title="running">&#10227;</span>':'')
       + (intr?'<span class="ibadge" title="idle-cap interrupted; still resumable">&#9208; interrupted</span>':'')
@@ -31,11 +61,11 @@ function sessCard(t){
       + '<span class="sp"></span>'
       + '<button class="icon drop" title="drop">&#215;</button></div>'
     + '<div class="title" contenteditable="plaintext-only" title="click to rename">'+esc(t.title)+'</div>'
-    + '<div class="sub" title="'+esc(t.session||t.origin_session||'')+'">'+ (sidOf(t)||'&mdash;') + (nart?'  &#183; '+nart+' &#9633;':'') + '</div>'
+    + '<div class="sub" title="'+esc(t.session||t.origin_session||'')+'">'+ (esc(sidOf(t))||'&mdash;') + (nart?'  &#183; '+nart+' &#9633;':'') + '</div>'
     + (resumeId(t)?'<div class="rid"><code class="ridc" data-cmd="omp --resume '+resumeId(t)+'" title="click to copy: resume this card\'s session in a terminal">omp --resume '+resumeId(t)+'</code></div>':'')
     + '<div class="cfoot">'
       + (run?'<button class="b res" disabled>running&#8230;</button>':LIVE[t.id]?'<button class="b res" disabled title="open in a terminal: continue it there, or review from its page">in terminal</button>':'<button class="b res run">&#9654; resume</button>')
-      + '<button class="b open" data-open="'+t.id+'">open &#8599;</button>'
+      + '<button class="b open" data-open="'+esc(t.id)+'">open &#8599;</button>'
       + '<span class="sp"></span>'
       + '<button class="icon more" title="details">&#9776;</button></div>'
     + '<div class="exp">'
@@ -45,13 +75,13 @@ function sessCard(t){
     + '</article>';
 }
 function roadItem(t){
-  return '<div class="ritem p'+t.priority+'" data-id="'+t.id+'">'
+  return '<div class="ritem p'+t.priority+'" data-id="'+esc(t.id)+'">'
     + '<span class="grip" title="drag to reorder">&#10303;</span><span class="pchip p'+t.priority+'">p'+t.priority+'</span>'
     + '<div class="rbody">'
       + '<div class="title" contenteditable="plaintext-only" title="click to rename">'+esc(t.title)+'</div>'
       + '<div class="ractions">'
         + '<button class="b go run">&#9654; start session</button>'
-        + '<button class="b open" data-open="'+t.id+'">open</button>'
+        + '<button class="b open" data-open="'+esc(t.id)+'">open</button>'
         + '<button class="b more">notes</button>'
         + '<span class="sp"></span>'+stSel(t)
         + '<button class="icon drop" title="drop">&#215;</button></div>'
@@ -60,21 +90,22 @@ function roadItem(t){
 }
 function doneRow(t){
   var arc=!!t.archived && t.status==='done';
-  return '<div class="drow" data-id="'+t.id+'"><span class="pill st-'+(arc?'archived':t.status)+'"'+(arc?' title="auto-archived '+esc(t.archived)+'"':'')+'>'+(arc?'archived':t.status)+'</span>'
+  return '<div class="drow" data-id="'+esc(t.id)+'"><span class="pill st-'+(arc?'archived':t.status)+'"'+(arc?' title="auto-archived '+esc(t.archived)+'"':'')+'>'+(arc?'archived':t.status)+'</span>'
     + '<span class="title" contenteditable="plaintext-only">'+esc(t.title)+'</span>'
-    + (arc?'<a class="restore" title="move back to Current sessions">restore</a>':'')
-    + '<a class="open" data-open="'+t.id+'">open</a>'
-    + '<button class="icon drop" title="delete">&#215;</button></div>';
+    + '<a class="restore" title="reopen task" data-status="'+(arc?'doing':'todo')+'">restore</a>'
+    + '<a class="open" data-open="'+esc(t.id)+'">open</a>'
+    + (t.status==='dropped'?'':'<button class="icon drop" title="drop">&#215;</button>')+'</div>';
 }
 function setNum(id,n){ var e=document.getElementById(id); if(e) e.textContent=n; }
 
 function paint(board){
-  var tasks=board.tasks.slice();
+  var tasks=board.tasks;
+  var expanded=document.querySelectorAll('.open-exp[data-id]');
   var live=tasks.filter(function(t){return t.status!=='done'&&t.status!=='dropped';});
   var done=tasks.filter(function(t){return t.status==='done'||t.status==='dropped';});
   var sessions=live.filter(isSess);
   var road=live.filter(function(t){return !isSess(t);});
-  sessions.sort(function(a,b){ return byRank(a,b) || (SPAWNING.has(b.id)-SPAWNING.has(a.id)) || (RANK[a.status]-RANK[b.status]) || (b.priority-a.priority) || (a.order-b.order); });
+  sessions.sort(function(a,b){ return byRank(a,b) || (SPAWNING.has(b.id)-SPAWNING.has(a.id)) || (RANK[a.status]-RANK[b.status]) || (a.priority-b.priority) || (a.order-b.order); });
   road.sort(function(a,b){ return byRank(a,b) || (a.priority-b.priority) || (a.order-b.order); });
   done.sort(function(a,b){ return (b.updated<a.updated?-1:b.updated>a.updated?1:0); });
 
@@ -90,7 +121,11 @@ function paint(board){
   document.getElementById('donebox').hidden = done.length===0;
   document.querySelector('#donebox>summary').textContent='Done / dropped / archived ('+done.length+')';
   document.getElementById('empty').hidden = tasks.length!==0;
-  applyKfoc(); checkWaits(tasks);
+  expanded.forEach(function(old){
+    var card=document.querySelector('[data-id="'+CSS.escape(old.dataset.id)+'"]');
+    if(card) card.classList.add('open-exp');
+  });
+  applyKfoc();
 }
 
 /* ---- waiting-on-you alerts ----
@@ -104,9 +139,9 @@ function paint(board){
 var WAIT={ approval:{icon:'&#9888;', label:'needs approval', urgent:true},
            question:{icon:'&#10067;', label:'has a question', urgent:true},
            idle:{icon:'&#9998;', label:'your turn', urgent:false} };
-var seenWait=new Set(), firstWaitPass=true;
+var seenWait=new Set(), firstWaitPass=true, notifications=new Map();
 function aPref(k, dflt){ try{ var v=localStorage.getItem('tb_alert_'+k); return v==null?dflt:v==='1'; }catch(_){ return dflt; } }
-function setAPref(k, v){ try{ localStorage.setItem('tb_alert_'+k, v?'1':'0'); }catch(_){} paintAlertBtns(); }
+function setAPref(k, v){ try{ localStorage.setItem('tb_alert_'+k, v?'1':'0'); }catch(_){} syncPrefs(); }
 function canNotify(){ return typeof Notification!=='undefined' && Notification.permission==='granted' && aPref('desk', true); }
 function paintAlertBtns(){
   var n=document.getElementById('notifbtn'), i=document.getElementById('idlebtn');
@@ -119,12 +154,33 @@ document.getElementById('notifbtn').onclick=async function(){
   if(Notification.permission==='granted') setAPref('desk', !aPref('desk', true));
 };
 document.getElementById('idlebtn').onclick=function(){ setAPref('idle', !aPref('idle', true)); };
+function syncPrefs(){
+  paintAlertBtns();
+  var idle=aPref('idle',true);
+  if(!idle) document.querySelectorAll('#toasts .w-idle').forEach(function(el){ el.remove(); });
+  var desk=canNotify();
+  notifications.forEach(function(entry,key){ if(!desk || (!idle && !entry.urgent)) closeNotification(key); });
+}
+window.addEventListener('storage',function(e){
+  if(!e.key || e.key.startsWith('tb_alert_')) syncPrefs();
+  if(e.key && e.key.startsWith('tb_wd_') && e.newValue==='1') clearAlert(e.key.slice(6));
+});
+window.addEventListener('focus',syncPrefs);
 paintAlertBtns();
 function dismissed(key){ try{ return localStorage.getItem('tb_wd_'+key)==='1'; }catch(_){ return false; } }
-function dismiss(key){ try{ localStorage.setItem('tb_wd_'+key,'1'); }catch(_){} var el=document.querySelector('#toasts .toast[data-key="'+CSS.escape(key)+'"]'); if(el) el.remove(); }
+function closeNotification(key){
+  var entry=notifications.get(key);
+  if(entry){ notifications.delete(key); entry.notice.close(); }
+}
+function clearAlert(key){
+  closeNotification(key);
+  var el=document.querySelector('#toasts .toast[data-key="'+CSS.escape(key)+'"]');
+  if(el) el.remove();
+}
+function dismiss(key){ try{ localStorage.setItem('tb_wd_'+key,'1'); }catch(_){} clearAlert(key); }
 function toast(t, key){
   var w=WAIT[t.waiting], el=document.createElement('div');
-  el.className='toast w-'+t.waiting; el.setAttribute('data-key', key); el.setAttribute('data-id', t.id);
+  el.className='toast w-'+t.waiting; el.dataset.key=key; el.dataset.task=t.id;
   el.innerHTML='<span class="tic">'+w.icon+'</span><div class="tbd"><div class="tt">'+esc(t.title||t.id)+'</div><div class="tx">'+w.label+(t.waitText?' &middot; '+esc(t.waitText):'')+'</div></div><button class="tcl" title="dismiss">&#215;</button>';
   document.getElementById('toasts').appendChild(el);
   if(!w.urgent) setTimeout(function(){ if(el.parentNode) el.remove(); }, 12000);
@@ -134,30 +190,37 @@ function sysNotify(t, key){
   try{
     var w=WAIT[t.waiting];
     var n=new Notification((t.title||t.id)+' '+w.label, { body:t.waitText||'', tag:key, requireInteraction:!!w.urgent });
-    n.onclick=function(){ window.focus(); openOverlay(t.id); dismiss(key); n.close(); };
+    notifications.set(key,{notice:n,urgent:w.urgent});
+    n.onclose=function(){ notifications.delete(key); };
+    n.onclick=function(){ window.focus(); if(openOverlay(t.id)) dismiss(key); };
   }catch(_){}
 }
 function checkWaits(tasks){
-  var live={}, urgent=0;
+  var live=new Set(), urgent=0;
   tasks.forEach(function(t){
     if(!WAIT[t.waiting] || t.status==='done' || t.status==='dropped') return;
-    var key=t.id+'|'+(t.waitSince||''); live[key]=1;
+    var key=t.id+'|'+(t.waitSince||''); live.add(key);
     if(WAIT[t.waiting].urgent) urgent++;
-    if(seenWait.has(key)) return; seenWait.add(key);
+    if(seenWait.has(key)) return;
     if(dismissed(key)) return;
     if(t.waiting==='idle' && !aPref('idle', true)) return;
     if(firstWaitPass && (t.waiting==='idle' || Date.now()-Date.parse(t.waitSince) > 3600e3)) return;
     toast(t, key); sysNotify(t, key);
   });
-  var ts=document.querySelectorAll('#toasts .toast'); for(var n=0;n<ts.length;n++) if(!live[ts[n].getAttribute('data-key')]) ts[n].remove();
-  document.title=(urgent?'('+urgent+') ':'')+'Absol';
+  seenWait.forEach(function(key){
+    if(live.has(key)) return;
+    clearAlert(key);
+    try{ localStorage.removeItem('tb_wd_'+key); }catch(_){}
+  });
+  seenWait=live;
+  document.title=(urgent?'('+urgent+') ':'')+boardTitle;
   firstWaitPass=false;
 }
 document.getElementById('toasts').addEventListener('click', function(e){
   var el=e.target.closest('.toast'); if(!el) return;
   var key=el.getAttribute('data-key');
   if(e.target.closest('.tcl')){ dismiss(key); return; }
-  openOverlay(el.getAttribute('data-id')); dismiss(key);
+  if(openOverlay(el.dataset.task)) dismiss(key);
 });
 /* ---- drag to reorder within Current sessions or Roadmap (grab the grip) ----
    The dropped order is saved as `rank` 1..n on every card in that section.
@@ -170,7 +233,7 @@ document.addEventListener('pointerdown', function(e){ var g=e.target.closest&&e.
 document.addEventListener('pointerup', function(){ if(drag) return; var c=document.querySelectorAll('[draggable="true"]'); for(var n=0;n<c.length;n++) c[n].draggable=false; });
 document.addEventListener('dragstart', function(e){
   var c=e.target.closest&&e.target.closest('.card[draggable="true"],.ritem[draggable="true"]'); if(!c) return;
-  drag={el:c, wrap:c.parentNode}; drag.before=wrapIds(drag.wrap).join(',');
+  drag={el:c, wrap:c.parentNode, next:c.nextSibling}; drag.before=wrapIds(drag.wrap).join(',');
   try{ e.dataTransfer.effectAllowed='move'; e.dataTransfer.setData('text/plain', c.getAttribute('data-id')); }catch(_){}
   c.classList.add('dragging');
 });
@@ -183,10 +246,14 @@ document.addEventListener('dragover', function(e){
   var after = grid ? e.clientX > r.left+r.width/2 : e.clientY > r.top+r.height/2;
   var ref = after ? over.nextSibling : over; if(ref!==drag.el && ref!==drag.el.nextSibling) drag.wrap.insertBefore(drag.el, ref);
 });
-document.addEventListener('drop', function(e){ if(drag) e.preventDefault(); });
+document.addEventListener('drop', function(e){
+  if(!drag) return;
+  e.preventDefault(); drag.dropped=drag.wrap.contains(e.target);
+});
 document.addEventListener('dragend', function(){
   if(!drag) return; var d=drag; drag=null;
   d.el.classList.remove('dragging'); d.el.draggable=false;
+  if(!d.dropped){ d.wrap.insertBefore(d.el,d.next); return; }
   var ids=wrapIds(d.wrap); if(ids.join(',')===d.before) return;
   post(ids.map(function(id,i){ return {op:'update', id:id, rank:i+1}; }));
 });
@@ -195,29 +262,65 @@ document.addEventListener('change', function(ev){
   var el=ev.target, id=idOf(el); if(!id) return;
   if(el.classList.contains('st')) edit({op:'update',id,status:el.value});
   else if(el.classList.contains('prio')) edit({op:'update',id,priority:Number(el.value)});
+  else return;
+  el.blur();
 });
-document.addEventListener('blur', function(ev){
-  var el=ev.target, id=idOf(el); if(!id) return;
-  if(el.classList.contains('own')) edit({op:'update',id,owner:el.value.trim()});
-  else if(el.classList.contains('notes')) edit({op:'note',id,text:el.value});
-  else if(el.classList.contains('title')) edit({op:'update',id,title:el.textContent.trim()});
+function fieldValue(el){ return el.matches('.notes')?el.value:el.matches('.own')?el.value.trim():el.textContent.trim(); }
+document.addEventListener('focusin',function(e){
+  var el=e.target;
+  if(el.matches('.own,.notes,.title') && !el.hasAttribute('data-unsaved')) el.dataset.saved=fieldValue(el);
+});
+document.addEventListener('keydown',function(e){
+  var el=e.target;
+  if(e.isComposing || !el.matches('.title,.own,.notes')) return;
+  if(e.key==='Escape'){
+    if(el.matches('.title')) el.textContent=el.dataset.saved;
+    else el.value=el.dataset.saved;
+    delete el.dataset.unsaved;
+    el.blur();
+  } else if(e.key==='Enter' && !el.matches('.notes')){ e.preventDefault(); el.blur(); }
+});
+document.addEventListener('blur', async function(ev){
+  var el=ev.target;
+  if(!el.matches('.own,.notes,.title')) return;
+  var id=idOf(el), value=fieldValue(el);
+  if(!id) return;
+  if(el.matches('.title') && !value){ el.textContent=el.dataset.saved; value=el.dataset.saved; }
+  if(value===el.dataset.saved && !el.hasAttribute('data-unsaved')) return;
+  var change=el.matches('.notes')?{op:'note',id,text:value}:el.matches('.own')?{op:'update',id,owner:value}:{op:'update',id,title:value};
+  var attempt=String(Number(el.dataset.unsaved||0)+1);
+  el.dataset.unsaved=attempt;
+  if(await edit(change)){
+    el.dataset.saved=value;
+    if(el.dataset.unsaved===attempt) delete el.dataset.unsaved;
+  }
 }, true);
 document.addEventListener('click', function(ev){
   var t=ev.target;
   if(t.classList.contains('more')){ var c=t.closest('.card,.ritem'); if(c) c.classList.toggle('open-exp'); return; }
   if(t.classList.contains('drop')){ var id=idOf(t); if(id) edit({op:'drop',id}); return; }
-  if(t.classList.contains('restore')){ var idr=idOf(t); if(idr) edit({op:'update',id:idr,status:'doing',archived:''}); return; }
+  if(t.classList.contains('restore')){ var idr=idOf(t); if(idr) edit({op:'update',id:idr,status:t.dataset.status,archived:''}); return; }
   if(t.classList.contains('run')){ var id2=idOf(t); var node=t.closest('[data-id]'); var ttl=node&&node.querySelector('.title')?node.querySelector('.title').textContent:id2; if(id2) runTask(id2,ttl); return; }
   if(t.classList.contains('open')){ ev.preventDefault(); var id3=t.getAttribute('data-open'); if(id3) openOverlay(id3); return; }
 });
 
 function openOverlay(id){
-  document.getElementById('ovframe').src='/task/'+id;
+  var frame=document.getElementById('ovframe'), url='/task/'+id;
+  if(frame.getAttribute('src')===url) return true;
+  if(!canLeaveOverlay()) return false;
+  frame.src=url;
   document.getElementById('ovnew').href='/task/'+id;
   document.getElementById('ovtitle').textContent='task '+id;
   document.getElementById('ov').classList.add('on');
+  return true;
+}
+function canLeaveOverlay(){
+  var doc=document.getElementById('ovframe').contentDocument;
+  var page=doc && doc.defaultView;
+  return !page || !page.confirmDiscard || page.confirmDiscard();
 }
 function closeOverlay(){
+  if(!document.getElementById('ov').classList.contains('on') || !canLeaveOverlay()) return;
   document.getElementById('ov').classList.remove('on');
   document.getElementById('ovframe').src='about:blank';
 }
@@ -243,32 +346,47 @@ document.addEventListener('keydown', function(e){
 });
 
 async function runTask(id, title){
+  if(SPAWNING.has(id) || LIVE[id]) return;
   if(!confirm('Run an omp session for:\n\n'+title+'\n\nThis spends tokens and runs autonomously. Continue?')) return;
   try{
+    if(pendingEdits){
+      if(!(await writes)) return;
+    } else if(document.querySelector('[data-id="'+CSS.escape(id)+'"] [data-unsaved]')){
+      alert('Save your changes before starting this session.'); return;
+    }
     var r=await fetch('/api/spawn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:id})});
     var d=await r.json();
     if(!d.ok) alert('Cannot run: '+(d.error||('HTTP '+r.status)));
-    if(d.board){ rev=d.rev; SPAWNING=new Set(d.spawning||[]); paint(d.board); }
+    syncBoard(d);
   }catch(e){ alert('spawn request failed: '+e.message); }
 }
 
-document.addEventListener('focusin', function(e){ if(e.target.matches('input,textarea,select,[contenteditable]')) focusHold=true; });
-document.addEventListener('focusout', function(){ setTimeout(function(){ focusHold=!!document.querySelector('input:focus,textarea:focus,select:focus,[contenteditable]:focus'); },0); });
+window.addEventListener('beforeunload',function(e){
+  var el=document.activeElement;
+  if(pendingEdits || document.querySelector('[data-unsaved]') || document.getElementById('addt').value.trim() ||
+      (el.matches('.own,.notes,.title') && fieldValue(el)!==el.dataset.saved)){
+    e.preventDefault(); e.returnValue=true;
+  }
+});
 
-function addTask(){
+async function addTask(){
   var i=document.getElementById('addt'); var title=i.value.trim(); if(!title) return;
   var priority=Number(document.getElementById('addp').value);
-  i.value=''; edit({op:'add',title,priority});
+  var btn=document.getElementById('addb'); if(btn.disabled) return;
+  btn.disabled=true;
+  if(await edit({op:'add',title,priority}) && i.value.trim()===title) i.value='';
+  btn.disabled=false;
 }
 document.getElementById('addb').onclick=addTask;
-document.getElementById('addt').addEventListener('keydown', function(e){ if(e.key==='Enter') addTask(); });
+document.getElementById('addt').addEventListener('keydown', function(e){ if(e.key==='Enter' && !e.isComposing) addTask(); });
 
 async function poll(){
   try{
-    var d=await (await fetch('/api/board')).json();
+    var r=await fetch('/api/board');
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    var d=await r.json();
     document.getElementById('dot').style.opacity=1;
-    var sk=(d.spawning||[]).join(',')+'|'+Object.keys(d.live||{}).sort().join(',');
-    if((d.rev!==rev || sk!==lastSpawnKey) && !focusHold && !drag){ rev=d.rev; lastSpawnKey=sk; SPAWNING=new Set(d.spawning||[]); LIVE=d.live||{}; paint(d.board); }
+    syncBoard(d);
     setTimeout(function(){document.getElementById('dot').style.opacity=.5;},150);
   }catch(e){ document.getElementById('dot').style.opacity=.2; }
   setTimeout(poll,1500);

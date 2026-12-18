@@ -5,7 +5,8 @@
 //
 //   node smoke.mjs                 run the test
 //   node smoke.mjs worker <k> <dir> <n>   (internal child)
-import { mkdtempSync, rmSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -96,6 +97,54 @@ const t2 = lib.fold(lib.readAllEvents()).tasks.find((t) => t.id === "t_shared");
 ok("attach op folds onto the task", Array.isArray(t2.artifacts) && t2.artifacts.some((a) => a.art === "a_smoke"),
   `artifacts=${t2.artifacts.length}`);
 
-rmSync(dir, { recursive: true, force: true });
+// A bad record must not hide the rest of the board or make a task writable
+// outside the per-task directories.
+const beforeTorn = JSON.stringify(lib.fold(lib.readAllEvents()));
+writeFileSync(join(lib.eventsDir(), "torn.log"), 'null\n{"op":"add","id":"../invalid"}\n{"op":');
+ok("bad records do not affect existing tasks", JSON.stringify(lib.fold(lib.readAllEvents())) === beforeTorn);
+
+// Exercise real HTTP requests with no access to a user's omp executable or files.
+const server = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
+  env: { ...process.env, HOME: dir, TODO_BOARD_PORT: "0", TODO_BOARD_ARCHIVE_DAYS: "0", OMP_BIN: join(dir, "absent") },
+  stdio: ["ignore", "pipe", "inherit"],
+});
+try {
+  const [banner] = await Promise.race([
+    once(server.stdout, "data"),
+    once(server, "exit").then(() => { throw new Error("server exited before listening"); }),
+  ]);
+  const base = banner.toString().match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+  const post = (route, data, origin = base) => fetch(base + "/api/" + route, {
+    method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(data),
+  });
+  const taskId = "t_shared";
+  const changes = { edits: [{ op: "update", id: taskId, title: "not applied" }] };
+  ok("writes from another local origin are rejected", (await post("edit", changes, "http://localhost:9999")).status === 403);
+  changes.edits.push({ op: "drop" });
+  ok("invalid batches leave prior edits unapplied", (await post("edit", changes)).status === 400 &&
+    lib.fold(lib.readAllEvents()).tasks.find(t => t.id === taskId).title === "shared");
+  const failure = await post("spawn", { taskId });
+  const result = await failure.json();
+  ok("missing executable releases the slot and leaves task status alone", failure.status === 500 &&
+    !result.spawning.includes(taskId) && result.board.tasks.find(t => t.id === taskId).status === "todo");
+
+  const path = join(dir, "sessions", "review.jsonl");
+  const sibling = join(dir, "sessions-old", "review.jsonl");
+  mkdirSync(join(dir, "sessions"), { recursive: true });
+  mkdirSync(join(dir, "sessions-old"));
+  writeFileSync(sibling, "{}\n");
+  ok("a sibling with the same directory prefix is not a session root", (await post("import-session", { taskId, path: sibling })).status === 400);
+  writeFileSync(join(dir, "sample.txt"), "preview");
+  const message = content => JSON.stringify({ type: "message", message: { role: "assistant", content } });
+  writeFileSync(path, message("nested/sample.txt and sample.txt.bak"));
+  await post("import-session", { taskId, path });
+  const preview = base + "/api/file/" + taskId + "?path=sample.txt";
+  ok("partial file mentions are not authorized", (await fetch(preview)).status === 403);
+  writeFileSync(path, message("See `sample.txt`."));
+  ok("an exact file mention becomes readable on update", (await (await fetch(preview)).text()) === "preview");
+} finally {
+  server.kill();
+  rmSync(dir, { recursive: true, force: true });
+}
 console.log(fails === 0 ? "\nALL PASS" : `\n${fails} FAILURE(S)`);
 process.exit(fails === 0 ? 0 : 1);

@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-// Our own review surface — replaces lavish-axi. Zero deps, node 18+.
-// Localhost-only HTTP server: serves the board app shell, streams state,
-// and accepts human edits straight onto the coordinator-owned 'human' segment.
+// Loopback-only HTTP server for the board and session review pages.
 //
 //   node server.mjs                 bind 127.0.0.1:8787 (override: TODO_BOARD_PORT)
 //   ssh -L 8787:localhost:8787 box  then open http://localhost:8787 on your laptop
@@ -9,17 +7,18 @@
 // Security model: binds loopback ONLY. Reachability is the SSH tunnel; the
 // server itself is never exposed on the box's public interface.
 import { createServer } from "node:http";
+import { once } from "node:events";
 import { readFileSync, writeFileSync, renameSync, existsSync, readdirSync, mkdirSync, statSync, realpathSync, openSync, readSync, closeSync } from "node:fs";
-import { join, sep, dirname, isAbsolute } from "node:path";
+import { join, sep, dirname, isAbsolute, extname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { readAllEvents, fold, appendEvent, genId, nowTs, STATUSES, root, artifactsDir } from "./lib.mjs";
+import { readAllEvents, fold, appendEvent, genId, isTaskId, nowTs, STATUSES, root, artifactsDir } from "./lib.mjs";
 import { attach } from "./attach.mjs";
 import { parseSession, compactPrompt } from "./session-parse.mjs";
 import { commentBlock, freshPrompt } from "./prompts.mjs";
 
-const PORT = Number(process.env.TODO_BOARD_PORT) || 8787;
+const PORT = Number(process.env.TODO_BOARD_PORT || 8787);
 const HOST = "127.0.0.1";
 const ASSETS = join(dirname(fileURLToPath(import.meta.url)), "public");
 const OMP = process.env.OMP_BIN || "omp"; // resolved on PATH
@@ -33,18 +32,37 @@ const IDLE_MS = (Number(process.env.TODO_BOARD_IDLE_MIN) || 30) * 60_000;
 const ARCHIVE_DAYS = Number(process.env.TODO_BOARD_ARCHIVE_DAYS ?? 3);
 const ARCHIVE_SWEEP_MS = 15 * 60_000;
 const OPENED_THROTTLE_MS = 10 * 60_000;
-const running = new Map(); // taskId -> { pid, started }
-const queue = new Map(); // taskId -> fn[]: reviews that arrived while a run was busy, drained on exit
+const running = new Set();
+const queue = new Map(); // taskId -> pending reviews in submission order
 
-// parse cache: avoid re-parsing a multi-MB .jsonl on every poll (keyed by mtime)
-const _pcache = new Map(); // path -> { mtimeMs, parsed, raw }
-function sessionCached(path) {
-  const mt = statSync(path).mtimeMs;
-  const hit = _pcache.get(path);
-  if (hit && hit.mtimeMs === mt) return hit;
-  const raw = readFileSync(path, "utf8");
-  const ent = { mtimeMs: mt, parsed: parseSession(raw), raw };
-  _pcache.set(path, ent);
+// Bound the LRU by source bytes. A large transcript can still be read without
+// retaining it (and its parsed turns) for the lifetime of the server.
+const CACHE_BYTES = 64 * 1024 * 1024;
+const cache = new Map();
+let cachedBytes = 0;
+const version = (st) => `${st.dev}-${st.ino}-${st.ctimeMs}-${st.mtimeMs}-${st.size}`;
+function sessionCached(path, st = statSync(path)) {
+  const key = version(st);
+  const hit = cache.get(path);
+  if (hit) {
+    cache.delete(path);
+    if (hit.key === key) {
+      cache.set(path, hit);
+      return hit;
+    }
+    cachedBytes -= hit.size;
+  }
+  const parsed = parseSession(readFileSync(path, "utf8"));
+  const ent = { key, parsed, size: st.size };
+  if (st.size && st.size <= CACHE_BYTES) {
+    while (cachedBytes + st.size > CACHE_BYTES || cache.size >= 64) {
+      const oldest = cache.keys().next().value;
+      cachedBytes -= cache.get(oldest).size;
+      cache.delete(oldest);
+    }
+    cache.set(path, ent);
+    cachedBytes += st.size;
+  }
   return ent;
 }
 const parseSessionCached = (path) => sessionCached(path).parsed;
@@ -55,7 +73,7 @@ function snapshot() {
   const board = fold(events);
   const live = {};
   for (const t of board.tasks) { const L = terminalLink(t.id); if (L) live[t.id] = { pid: L.pid }; }
-  return { rev: events.length, board, spawning: [...running.keys()], cap: MAX_SPAWN, live };
+  return { rev: events.length, board, spawning: [...running], cap: MAX_SPAWN, live };
 }
 
 // ---- terminal link: deliver board input into the live terminal session ----
@@ -68,7 +86,7 @@ const LIVE_FRESH_MS = 15_000;
 function terminalLink(taskId) {
   try {
     const L = JSON.parse(readFileSync(join(root(), "live", taskId + ".json"), "utf8"));
-    if (!L || !Number.isInteger(L.pid) || Date.now() - Number(L.ts) > LIVE_FRESH_MS) return null;
+    if (!Number.isInteger(L?.pid) || L.pid <= 0 || !Number.isFinite(L.ts) || Math.abs(Date.now() - L.ts) > LIVE_FRESH_MS) return null;
     process.kill(L.pid, 0);
     return L;
   } catch { return null; }
@@ -88,29 +106,22 @@ const FIELD_KEYS = new Set(["title", "status", "priority", "owner", "notes", "or
 function sanitize(e) {
   if (!e || !ALLOWED_OPS.has(e.op)) return null;
   const out = { op: e.op };
-  if (e.id) out.id = String(e.id);
-  for (const k of FIELD_KEYS) if (e[k] !== undefined) out[k] = e[k];
-  if (out.status !== undefined && !STATUSES.includes(out.status)) return null;
-  if (out.op !== "add" && out.op !== "drop" && !out.id) return null;
-  return out;
-}
-
-function applyEdits(edits) {
-  let n = 0;
-  for (const raw of Array.isArray(edits) ? edits : []) {
-    const e = sanitize(raw);
-    if (!e) continue;
-    const id = e.id || (e.op === "add" ? genId() : undefined);
-    if (!id && e.op !== "drop") continue;
-    appendEvent("human", { ...e, id: id || e.id });
-    n++;
+  out.id = e.id ?? (e.op === "add" ? genId() : undefined);
+  if (!isTaskId(out.id)) return null;
+  for (const k of FIELD_KEYS) {
+    if (e[k] === undefined) continue;
+    if (k === "rank" && e[k] === null) { out.rank = null; continue; }
+    if (["rank", "priority", "order"].includes(k) ? !Number.isFinite(e[k]) : typeof e[k] !== "string") return null;
+    out[k] = e[k];
   }
-  return n;
+  if (out.status !== undefined && !STATUSES.includes(out.status)) return null;
+  if (out.op === "note" && out.text === undefined) return null;
+  return out;
 }
 
 // ---- helpers ----
 const send = (res, code, type, body) => {
-  res.writeHead(code, { "content-type": type, "cache-control": "no-store" });
+  res.writeHead(code, { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "SAMEORIGIN" });
   res.end(body);
 };
 const json = (res, code, obj) => send(res, code, "application/json", JSON.stringify(obj));
@@ -120,33 +131,30 @@ const json = (res, code, obj) => send(res, code, "application/json", JSON.string
 // tunnel is open) could otherwise reach mutating routes. Legit local/tunnel
 // traffic always presents Host: localhost|127.0.0.1 and a same-origin (or
 // absent) Origin. Reject anything else before it touches state.
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-function hostOk(req) {
-  const host = String(req.headers.host || "").split(":")[0].toLowerCase();
-  return LOOPBACK.has(host);
-}
+const LOOPBACK_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 function originOk(req) {
   const o = req.headers.origin || req.headers.referer;
   if (!o) return true; // curl, same-origin navigations, and tests send none
-  try { return LOOPBACK.has(new URL(o).hostname.toLowerCase()); } catch { return false; }
+  try { return new URL(o).origin === new URL(`http://${req.headers.host}`).origin; } catch { return false; }
 }
 
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let data = "", size = 0;
-    req.on("data", (c) => {
-      size += c.length;
-      if (size > 1 << 20) { reject(new Error("body too large")); req.destroy(); return; }
-      data += c;
-    });
-    req.on("end", () => resolve(data));
-    req.on("error", reject);
-  });
+async function readPayload(req, res) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size <= 1 << 20) chunks.push(chunk);
+  }
+  if (size > 1 << 20) return json(res, 413, { ok: false, error: "body too large" });
+  let payload;
+  try { payload = JSON.parse(Buffer.concat(chunks, size).toString("utf8")); } catch {}
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return json(res, 400, { ok: false, error: "expected a JSON object" });
+  return payload;
 }
 
 // ---- per-task artifacts ----
-function findTask(id) {
-  return fold(readAllEvents()).tasks.find((t) => t.id === id) || null;
+function findTask(id, events = readAllEvents()) {
+  return fold(events).tasks.find((t) => t.id === id) || null;
 }
 
 const ART_CT = { html: "text/html; charset=utf-8", json: "application/json; charset=utf-8", png: "image/png", webp: "image/webp", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml" };
@@ -155,24 +163,27 @@ function serveArtifact(req, res, taskId, art) {
   const t = findTask(taskId);
   const a = t && (t.artifacts || []).find((x) => x.art === art);
   if (!a) return json(res, 404, { ok: false, error: "no such artifact" });
-  const base = artifactsDir();
-  const p = join(base, a.file);
-  if ((p !== base && !p.startsWith(base + sep)) || !existsSync(p)) return json(res, 404, { ok: false, error: "missing body" });
-  const ct = ART_CT[a.format] || "text/plain; charset=utf-8";
+  let p;
+  try {
+    const base = join(realpathSync(artifactsDir()), taskId);
+    p = realpathSync(join(artifactsDir(), a.file));
+    if (!p.startsWith(base + sep)) return json(res, 403, { ok: false, error: "outside task artifacts" });
+  } catch { return json(res, 404, { ok: false, error: "missing body" }); }
+  const ct = Object.hasOwn(ART_CT, a.format) ? ART_CT[a.format] : "text/plain; charset=utf-8";
   if (IMG_FMT.has(a.format)) {
     // figures are large but stable once written — revalidate cheaply via ETag
     let st; try { st = statSync(p); } catch { return json(res, 404, { ok: false, error: "missing body" }); }
     const etag = '"' + Math.round(st.mtimeMs) + "-" + st.size + '"';
     if (req && req.headers["if-none-match"] === etag) { res.writeHead(304, { etag, "cache-control": "no-cache" }); return res.end(); }
     const h = { "content-type": ct, "cache-control": "no-cache", "x-content-type-options": "nosniff", etag };
-    if (a.format === "svg") h["content-security-policy"] = "default-src 'none'; style-src 'unsafe-inline'";
+    if (a.format === "svg") h["content-security-policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
     res.writeHead(200, h);
     return res.end(readFileSync(p));
   }
   // html bodies render in a scripts-OFF sandboxed iframe; CSP is defence-in-depth
   // for anyone hitting the raw URL directly (no scripts, no exfil, no framing games).
   const headers = { "content-type": ct, "cache-control": "no-store", "x-content-type-options": "nosniff" };
-  if (a.format === "html") headers["content-security-policy"] = "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; font-src data:";
+  if (a.format === "html") headers["content-security-policy"] = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'";
   res.writeHead(200, headers);
   res.end(readFileSync(p));
 }
@@ -181,21 +192,25 @@ function serveArtifact(req, res, taskId, art) {
 // under root()/sessions/<taskId>. Both are trusted roots for import + resume.
 const SESSIONS_ROOT = join(homedir(), ".omp", "agent", "sessions");
 function underSessions(p) {
-  let rp; try { rp = realpathSync(p); } catch { return false; }
+  let rp;
+  try {
+    rp = realpathSync(p);
+    if (!rp.endsWith(".jsonl") || !statSync(rp).isFile()) return false;
+  } catch { return false; }
   for (const dir of [SESSIONS_ROOT, join(root(), "sessions")]) {
-    try { if (rp.startsWith(realpathSync(dir))) return true; } catch {}
+    try { if (rp.startsWith(realpathSync(dir) + sep)) return true; } catch {}
   }
   return false;
 }
 // newest .jsonl DIRECTLY under `dir` (a per-task session dir). Deterministic
 // capture: adoption + live-tail read only the task's OWN dir, never the whole
 // sessions root, so two concurrent sessions can never cross-bind transcripts.
-function newestInDir(dir) {
-  let best = null, bestM = -1;
+function newestInDir(dir, since = 0) {
+  let best = null, bestM = since;
   let ents; try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return null; }
   for (const e of ents) {
     if (!e.isFile() || !e.name.endsWith(".jsonl")) continue;
-    try { const mt = statSync(join(dir, e.name)).mtimeMs; if (mt > bestM) { bestM = mt; best = join(dir, e.name); } } catch {}
+    try { const mt = statSync(join(dir, e.name)).mtimeMs; if (mt >= bestM) { bestM = mt; best = join(dir, e.name); } } catch {}
   }
   return best;
 }
@@ -210,7 +225,6 @@ function sessionHead(file) {
     const buf = Buffer.alloc(16384);
     const n = readSync(fd, buf, 0, buf.length, 0);
     for (const line of buf.toString("utf8", 0, n).split("\n")) {
-      if (!line.includes('"type":"session"')) continue;
       try { const r = JSON.parse(line); if (r.type === "session") return r; } catch {}
     }
   } catch {} finally { if (fd !== undefined) try { closeSync(fd); } catch {} }
@@ -239,33 +253,31 @@ function findFork(parentFile, sinceMs) {
 // ---- unified session runner (confirm-gated in UI, capped here) ----
 // mode: "task" (own session, --continue), "resume" (resume a .jsonl by path),
 //       "compact" (fresh session seeded with omp's own rollup + comments).
-function runSession(taskId, { mode = "task", promptOverride = null, resumePath = null, label = "", onDone = null } = {}) {
-  const t = findTask(taskId);
+async function runSession(t, { mode = "task", promptOverride = null, resumePath = null, label = "" } = {}) {
   if (!t) return { ok: false, code: 404, error: "no such task" };
+  const taskId = t.id;
   if (running.has(taskId)) return { ok: false, code: 409, error: "a session is already running for this task" };
   if (running.size >= MAX_SPAWN) return { ok: false, code: 429, error: `cap reached: ${running.size}/${MAX_SPAWN} sessions running` };
 
-  const env = { ...process.env, TODO_BOARD_TASK: taskId };
+  const env = { ...process.env, TODO_BOARD_DIR: root(), TODO_BOARD_TASK: taskId };
   // Every task keeps its transcript in ONE stable dir. Capture is deterministic:
   // the review view adopts from HERE (never "newest .jsonl anywhere"), so two
   // concurrent sessions can never cross-bind, and the file is live-tailable.
   const sessDir = join(root(), "sessions", taskId);
-  try { mkdirSync(sessDir, { recursive: true }); } catch {}
-  const hasLocal = () => { try { return readdirSync(sessDir).some((f) => f.endsWith(".jsonl")); } catch { return false; } };
+  mkdirSync(sessDir, { recursive: true });
 
-  let args, verb, prevMtime = 0;
+  let args, verb;
   if (mode === "compact") {
     args = ["-p", "--print-thoughts", "--session-dir", sessDir, promptOverride || "Continue."]; // fresh, seeded prompt
     verb = "started (compact)";
   } else if (mode === "resume") {
     if (!resumePath || !underSessions(resumePath)) return { ok: false, code: 400, error: "resume path missing or outside sessions root" };
-    try { prevMtime = statSync(resumePath).mtimeMs; } catch {}
-    args = (dirname(resumePath) === sessDir)
+    args = (dirname(resumePath) === sessDir && newestInDir(sessDir) === resumePath)
       ? ["-p", "--print-thoughts", "--session-dir", sessDir, "--continue", promptOverride || "Continue."]        // own session: continue in place
       : ["-p", "--print-thoughts", "--session-dir", sessDir, "--resume", resumePath, promptOverride || "Continue."]; // external: resume, store here
     verb = "resumed";
   } else {
-    const resuming = hasLocal();
+    const resuming = !!newestInDir(sessDir);
     args = ["-p", "--print-thoughts", "--session-dir", sessDir];
     if (resuming) args.push("--continue");
     args.push(promptOverride || freshPrompt(t, resuming));
@@ -278,27 +290,30 @@ function runSession(taskId, { mode = "task", promptOverride = null, resumePath =
     // detached: own process group/session so a server restart (KillMode=process)
     // never reaches in-flight workers; parent still signals by pid for idle-kill.
     child = spawn(OMP, args, { cwd: root(), env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    // ENOENT and EACCES arrive as 'error', not 'exit'. Reserve the slot
+    // before awaiting launch, and only mark the task doing after success.
+    running.add(taskId);
+    await once(child, "spawn");
   } catch (e) {
+    running.delete(taskId);
     return { ok: false, code: 500, error: "spawn failed: " + (e && e.message) };
   }
-  running.set(taskId, { pid: child.pid, started: startMs });
-  appendEvent("spawner", { op: "update", id: taskId, status: "doing", interrupted: false });
-  appendEvent("spawner", { op: "log", id: taskId, text: `▶ ${verb} omp session${label ? " — " + label : ""} (pid ${child.pid})` });
+  // Register cleanup before writing any events: a log write can fail even
+  // after the OS has successfully launched the process.
 
   // live-bind: point the task at the worker's .jsonl as soon as it appears in
   // the per-task dir, so the review page tails new turns in real time — not only
   // once the run exits. Only emits an event when the bound file actually changes.
-  let bound = (t.session && dirname(t.session) === sessDir) ? t.session : null;
+  let bound = resumePath;
   const bind = (f) => { if (f && f !== bound) { bound = f; try { appendEvent("spawner", { op: "update", id: taskId, session: f }); } catch {} } };
-  const external = mode === "resume" && dirname(resumePath) !== sessDir;
-  const locate = () => newestInDir(sessDir) || (external ? findFork(resumePath, startMs - 5000) : null);
+  const locate = () => newestInDir(sessDir, startMs) || (resumePath ? findFork(resumePath, startMs) : null);
   const binder = setInterval(() => { try { bind(locate()); } catch {} }, 1500);
   binder.unref();
 
   let out = "", lastActivity = Date.now(), interrupted = false, lastFileM = 0;
   const cap = (d) => { lastActivity = Date.now(); out += d; if (out.length > 4_000_000) out = out.slice(-4_000_000); };
-  child.stdout.on("data", cap);
-  child.stderr.on("data", cap);
+  child.stdout.setEncoding("utf8").on("data", cap);
+  child.stderr.setEncoding("utf8").on("data", cap);
   child.on("error", (e) => cap(`\n[spawn error] ${e && e.message}\n`));
   // if the parent exits mid-run, the orphaned child's pipe breaks; swallow the
   // resulting stream error so it never throws in (a since-restarted) parent.
@@ -308,26 +323,25 @@ function runSession(taskId, { mode = "task", promptOverride = null, resumePath =
   // so an agent mid-tool-call (quiet on stdout but still writing turns) is never
   // mistaken for idle and killed.
   const idle = setInterval(() => {
-    try { const f = bound || newestInDir(sessDir); if (f) { const mt = statSync(f).mtimeMs; if (mt > lastFileM) { lastFileM = mt; lastActivity = Date.now(); } } } catch {}
+    try { if (bound) { const mt = statSync(bound).mtimeMs; if (mt > lastFileM) { lastFileM = mt; lastActivity = Date.now(); } } } catch {}
     if (Date.now() - lastActivity >= IDLE_MS) {
+      clearInterval(idle);
       interrupted = true;
       try { child.kill("SIGTERM"); } catch {}
       setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 5000).unref();
     }
   }, Math.max(1000, Math.min(30_000, IDLE_MS)));
   idle.unref();
-  child.on("exit", (exitCode) => {
+  child.once("close", (exitCode) => {
     clearInterval(idle); clearInterval(binder);
     running.delete(taskId);
     try {
       attach("spawner", taskId, "output", `${label || "session"} response${interrupted ? " (interrupted)" : ` (exit ${exitCode})`}`, { body: out || "(no output captured)", format: "text" });
-      // deterministic adoption: newest transcript in THIS task's own dir, else
-      // the fork omp made of an external resume, else an in-place resume whose
-      // file actually advanced.
-      let adopt = locate();
-      if (!adopt && mode === "resume") { try { if (statSync(resumePath).mtimeMs > prevMtime) adopt = resumePath; } catch {} }
+      // Only adopt a transcript written by this run; otherwise keep the
+      // existing binding (including a session resumed in place).
+      const adopt = locate();
       const cur = findTask(taskId);
-      if (adopt && (!cur || adopt !== cur.session)) appendEvent("spawner", { op: "update", id: taskId, session: adopt });
+      if (adopt && cur && adopt !== cur.session) appendEvent("spawner", { op: "update", id: taskId, session: adopt });
       if (interrupted) {
         // don't close it out and keep it in Current Sessions — just flag it as
         // stopped-but-resumable (status is left untouched).
@@ -336,19 +350,48 @@ function runSession(taskId, { mode = "task", promptOverride = null, resumePath =
       } else {
         appendEvent("spawner", { op: "log", id: taskId, text: `session finished (exit ${exitCode})` });
       }
-    } catch {}
-    // drain a review that queued while this run was busy (chains via its own exit)
-    try { const arr = queue.get(taskId); if (arr && arr.length) { const fn = arr.shift(); if (!arr.length) queue.delete(taskId); setImmediate(fn); } } catch {}
-    try { if (onDone) onDone(exitCode); } catch {}
+    } catch (e) { console.error("recording session result:", e); }
+    drainReviews(taskId).catch(e => console.error("draining reviews:", e));
   });
+  appendEvent("spawner", { op: "update", id: taskId, status: "doing", interrupted: false, archived: "" });
+  appendEvent("spawner", { op: "log", id: taskId, text: `▶ ${verb} omp session${label ? " — " + label : ""} (pid ${child.pid})` });
   return { ok: true, code: 200, pid: child.pid, running: running.size };
 }
 function spawnSession(taskId) {
   const t = findTask(taskId);
   const L = terminalLink(taskId);
   if (L) return { ok: false, code: 409, error: `this session is open in a terminal (pid ${L.pid}); continue it there, or send a review from its page` };
-  if (t && t.session && underSessions(t.session)) return runSession(taskId, { mode: "resume", resumePath: t.session, label: "resume" });
-  return runSession(taskId, { mode: "task" });
+  return t?.session ? runSession(t, { mode: "resume", resumePath: t.session, label: "resume" }) : runSession(t);
+}
+
+async function runReview(t, review) {
+  if (!t?.session || !existsSync(t.session)) return { ok: false, code: 400, error: "task has no associated session" };
+  const id = t.id;
+  const { block, compact, label } = review;
+  const link = terminalLink(id);
+  if (link) {
+    deliverToTerminal(id, block, label);
+    appendEvent("reviewer", { op: "log", id, text: `${label} sent to terminal (pid ${link.pid})` });
+    return { ok: true, code: 200, delivered: "terminal", pid: link.pid };
+  }
+  return compact
+    ? runSession(t, { mode: "compact", promptOverride: compactPrompt(parseSessionCached(t.session), block), label: label + " (compact)" })
+    : runSession(t, { mode: "resume", resumePath: t.session, promptOverride: block, label });
+}
+
+async function drainReviews(id) {
+  while (!running.has(id) && queue.has(id)) {
+    const pending = queue.get(id);
+    const review = pending.shift();
+    if (!pending.length) queue.delete(id);
+    try {
+      const result = await runReview(findTask(id), review);
+      if (result.ok) continue;
+      throw new Error(result.error);
+    } catch (e) {
+      appendEvent("reviewer", { op: "log", id, text: `Queued review failed: ${e.message}\n${review.block}` });
+    }
+  }
 }
 
 // ---- routes ----
@@ -356,29 +399,29 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${HOST}`);
     let m;
-    if (!hostOk(req)) return json(res, 403, { ok: false, error: "forbidden host (loopback only)" });
+    if (!LOOPBACK_HOST.test(req.headers.host)) return json(res, 403, { ok: false, error: "forbidden host (loopback only)" });
     if (req.method !== "GET" && !originOk(req)) return json(res, 403, { ok: false, error: "cross-origin blocked" });
+    const payload = req.method === "POST" ? await readPayload(req, res) : null;
+    if (res.writableEnded) return;
     if (req.method === "GET" && url.pathname === "/") return send(res, 200, "text/html; charset=utf-8", PAGE);
     if (req.method === "GET" && url.pathname === "/api/board") return json(res, 200, snapshot());
     if (req.method === "POST" && url.pathname === "/api/edit") {
-      const body = await readBody(req);
-      let payload; try { payload = JSON.parse(body || "{}"); } catch { return json(res, 400, { ok: false, error: "bad json" }); }
-      const n = applyEdits(payload.edits);
-      return json(res, 200, { ok: true, applied: n, ...snapshot() });
+      const edits = Array.isArray(payload.edits) ? payload.edits.map(sanitize) : [];
+      if (!edits.length || edits.includes(null)) return json(res, 400, { ok: false, error: "invalid edits" });
+      for (const edit of edits) appendEvent("human", edit);
+      return json(res, 200, { ok: true, applied: edits.length, ...snapshot() });
     }
     if (req.method === "POST" && url.pathname === "/api/spawn") {
-      const body = await readBody(req);
-      let payload; try { payload = JSON.parse(body || "{}"); } catch { return json(res, 400, { ok: false, error: "bad json" }); }
-      const r = spawnSession(String(payload.taskId || ""));
-      return json(res, r.code || (r.ok ? 200 : 400), { ...r, ...snapshot() });
+      if (!isTaskId(payload.taskId)) return json(res, 400, { ok: false, error: "invalid task id" });
+      const r = await spawnSession(payload.taskId);
+      return json(res, r.code, { ...r, ...snapshot() });
     }
     // associate an omp session .jsonl with a task (validated under sessions root)
     if (req.method === "POST" && url.pathname === "/api/import-session") {
-      const body = await readBody(req);
-      let payload; try { payload = JSON.parse(body || "{}"); } catch { return json(res, 400, { ok: false, error: "bad json" }); }
       const taskId = String(payload.taskId || ""); const path = String(payload.path || "");
       if (!findTask(taskId)) return json(res, 404, { ok: false, error: "no such task" });
-      if (!path || !underSessions(path) || !existsSync(path)) return json(res, 400, { ok: false, error: "path missing or outside ~/.omp/agent/sessions" });
+      if (!underSessions(path)) return json(res, 400, { ok: false, error: "expected a .jsonl file under a sessions directory" });
+      if (running.has(taskId) || terminalLink(taskId)) return json(res, 409, { ok: false, error: "task has an active session" });
       appendEvent("importer", { op: "update", id: taskId, session: realpathSync(path) });
       return json(res, 200, { ok: true, ...snapshot() });
     }
@@ -391,44 +434,35 @@ const server = createServer(async (req, res) => {
       // (or run state) actually changes — an unchanged reload gets a tiny 304.
       let st; try { st = statSync(t.session); } catch (e) { return json(res, 500, { ok: false, error: "stat failed: " + e.message }); }
       const link = terminalLink(t.id);
-      const etag = '"' + Math.round(st.mtimeMs) + "-" + st.size + "-" + (running.has(t.id) ? 1 : 0) + (link ? "L" + link.pid : "") + '"';
+      const etag = `"${version(st)}-${running.has(t.id) ? 1 : 0}-${link?.pid || 0}"`;
       if (req.headers["if-none-match"] === etag) { res.writeHead(304, { etag, "cache-control": "no-cache" }); return res.end(); }
-      let p; try { p = parseSessionCached(t.session); } catch (e) { return json(res, 500, { ok: false, error: "parse failed: " + e.message }); }
+      let p; try { p = sessionCached(t.session, st).parsed; } catch (e) { return json(res, 500, { ok: false, error: "parse failed: " + e.message }); }
       const body = JSON.stringify({ ok: true, hasSession: true, taskId: t.id, path: t.session, title: p.title, tokens: p.tokens, promptTokens: p.promptTokens, cost: p.cost, hasCompaction: !!p.compaction, turns: p.turns, running: running.has(t.id), terminal: link ? { pid: link.pid } : null });
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-cache", etag });
       return res.end(body);
     }
     // review: assembled comments -> prompt -> resume the reviewed session
     if (req.method === "POST" && url.pathname === "/api/review") {
-      const body = await readBody(req);
-      let payload; try { payload = JSON.parse(body || "{}"); } catch { return json(res, 400, { ok: false, error: "bad json" }); }
       const t = findTask(String(payload.taskId || ""));
       if (!t) return json(res, 404, { ok: false, error: "no such task" });
       if (!t.session || !existsSync(t.session)) return json(res, 400, { ok: false, error: "task has no associated session" });
       const comments = Array.isArray(payload.comments) ? payload.comments : [];
-      if (!comments.length) return json(res, 400, { ok: false, error: "no comments to send" });
-      const block = commentBlock(comments);
-      const link = terminalLink(t.id);
-      if (link) {
-        deliverToTerminal(t.id, block, `review (${comments.length} comment${comments.length > 1 ? "s" : ""})`);
-        appendEvent("reviewer", { op: "log", id: t.id, text: `✒ review sent to the terminal session (pid ${link.pid}, ${comments.length} comment${comments.length > 1 ? "s" : ""})` });
-        return json(res, 200, { ok: true, delivered: "terminal", pid: link.pid, ...snapshot() });
+      if (!comments.length || comments.some(c => typeof c?.text !== "string" || !c.text.trim())) {
+        return json(res, 400, { ok: false, error: "expected non-empty comments" });
       }
-      appendEvent("reviewer", { op: "log", id: t.id, text: `✒ review sent (${comments.length} comment${comments.length > 1 ? "s" : ""})` });
-      const runReview = () => {
-        const cur = findTask(t.id);
-        return payload.compact
-          ? runSession(t.id, { mode: "compact", promptOverride: compactPrompt(parseSessionCached(cur.session), block), label: "review (compact)" })
-          : runSession(t.id, { mode: "resume", resumePath: cur.session, promptOverride: block, label: "review" });
+      const review = {
+        block: commentBlock(comments), compact: !!payload.compact,
+        label: `review (${comments.length} comment${comments.length > 1 ? "s" : ""})`,
       };
-      // busy? queue it instead of a flat 409 — drains when the current run exits.
       if (running.has(t.id)) {
-        const arr = queue.get(t.id) || []; arr.push(() => { runReview(); }); queue.set(t.id, arr);
-        appendEvent("reviewer", { op: "log", id: t.id, text: `⧗ review queued — runs when the current session finishes` });
+        const pending = queue.get(t.id) || [];
+        pending.push(review);
+        queue.set(t.id, pending);
+        appendEvent("reviewer", { op: "log", id: t.id, text: `${review.label} queued until the current session finishes` });
         return json(res, 202, { ok: true, queued: true, ...snapshot() });
       }
-      const r = runReview();
-      return json(res, r.code || (r.ok ? 200 : 400), { ...r, ...snapshot() });
+      const r = await runReview(t, review);
+      return json(res, r.code, { ...r, ...snapshot() });
     }
     // static client assets (css/js split out of the page templates) + vendored libs
     if (req.method === "GET" && (m = url.pathname.match(/^\/assets\/((?:vendor\/(?:fonts\/)?)?[A-Za-z0-9_-]+(?:\.min)?\.(?:css|js|woff2))$/))) {
@@ -444,11 +478,12 @@ const server = createServer(async (req, res) => {
     // images inside the transcript (pasted screenshots, tool-read charts) from omp's blob store
     if (req.method === "GET" && (m = url.pathname.match(/^\/api\/blob\/(t_[a-z0-9]+)\/([0-9a-f]{64})$/))) return serveBlob(res, m[1], m[2]);
     // a local file the session mentioned (image / text), for inline figures + file chips
-    if (req.method === "GET" && (m = url.pathname.match(/^\/api\/file\/(t_[a-z0-9]+)$/))) return serveFile(req, res, m[1], url.searchParams.get("path") || "");
+    if (req.method === "GET" && (m = url.pathname.match(/^\/api\/file\/(t_[a-z0-9]+)$/))) return serveFile(res, m[1], url.searchParams.get("path") || "");
     if (req.method === "GET" && (m = url.pathname.match(/^\/task\/(t_[a-z0-9]+)$/))) { markOpened(m[1]); return send(res, 200, "text/html; charset=utf-8", DETAIL); }
     if (req.method === "GET" && (m = url.pathname.match(/^\/api\/task\/(t_[a-z0-9]+)$/))) {
-      const t = findTask(m[1]);
-      return t ? json(res, 200, { rev: readAllEvents().length, running: running.has(t.id), terminal: !!terminalLink(t.id), task: t }) : json(res, 404, { ok: false, error: "no such task" });
+      const events = readAllEvents();
+      const t = findTask(m[1], events);
+      return t ? json(res, 200, { rev: events.length, running: running.has(t.id), terminal: !!terminalLink(t.id), task: t }) : json(res, 404, { ok: false, error: "no such task" });
     }
     if (req.method === "GET" && (m = url.pathname.match(/^\/artifact\/(t_[a-z0-9]+)\/(a_[a-z0-9]+)$/))) return serveArtifact(req, res, m[1], m[2]);
     if (url.pathname === "/favicon.ico") return send(res, 204, "text/plain", "");
@@ -480,25 +515,31 @@ function serveBlob(res, taskId, hash) {
 // appear in this task's transcript, the real path must sit under $HOME or /tmp
 // with no dot-segment (no ~/.ssh, ~/.aws, ~/.git-credentials, ~/.omp), and only
 // image/text extensions are served — never as HTML.
-const LOOPBACK_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
 const FILE_CT = {
   png: "image/png", webp: "image/webp", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml",
   md: 0, txt: 0, log: 0, csv: 0, tsv: 0, json: 0, jsonl: 0, yaml: 0, yml: 0, toml: 0, ini: 0, sql: 0,
   py: 0, sh: 0, js: 0, mjs: 0, ts: 0, tsx: 0, css: 0, html: 0, diff: 0, patch: 0, r: 0, go: 0, rs: 0,
 };
 const FILE_MAX = 8 * 1024 * 1024;
-function serveFile(req, res, taskId, raw) {
-  if (!LOOPBACK_HOST.test(String(req.headers.host || ""))) return json(res, 403, { ok: false, error: "bad host" });
+function mentionsPath(parsed, path) {
+  // Match a complete path in decoded message text, not a suffix of a different
+  // path, a prefix of another filename, or a fragment of a base64 image.
+  const literal = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const mention = new RegExp(`(?:^|[^\\w.@+~/\\-])${literal}(?![\\w@+~/\\-]|\\.[\\w.])`);
+  return parsed.turns.some(turn => turn.blocks.some(b => mention.test(b.text || b.args || "")));
+}
+function serveFile(res, taskId, raw) {
   const t = findTask(taskId);
   if (!t || !t.session || !existsSync(t.session)) return json(res, 404, { ok: false, error: "no session" });
   if (!raw || raw.length > 1024 || raw.includes("\0")) return json(res, 400, { ok: false, error: "bad path" });
-  const ext = (raw.split(".").pop() || "").toLowerCase();
-  if (!(ext in FILE_CT)) return json(res, 415, { ok: false, error: "file type not served" });
+  const ext = extname(raw).slice(1).toLowerCase();
+  if (!Object.hasOwn(FILE_CT, ext)) return json(res, 415, { ok: false, error: "file type not served" });
   let ent; try { ent = sessionCached(t.session); } catch (e) { return json(res, 500, { ok: false, error: "read failed: " + e.message }); }
-  if (!ent.raw.includes(raw)) return json(res, 403, { ok: false, error: "path not mentioned in this session" });
+  if (!mentionsPath(ent.parsed, raw)) return json(res, 403, { ok: false, error: "path not mentioned in this session" });
   const home = homedir();
   const abs = raw.startsWith("~/") ? join(home, raw.slice(2)) : isAbsolute(raw) ? raw : join(ent.parsed.cwd || home, raw);
   let rp; try { rp = realpathSync(abs); } catch { return json(res, 404, { ok: false, error: "no such file" }); }
+  if (!Object.hasOwn(FILE_CT, extname(rp).slice(1).toLowerCase())) return json(res, 415, { ok: false, error: "file type not served" });
   const root = [home, "/tmp"].map((r) => { try { return realpathSync(r); } catch { return r; } }).find((r) => rp.startsWith(r + sep));
   if (!root || rp.slice(root.length + 1).split(sep).some((s) => s.startsWith("."))) return json(res, 403, { ok: false, error: "outside allowed roots" });
   let st; try { st = statSync(rp); } catch { return json(res, 404, { ok: false, error: "no such file" }); }
@@ -549,8 +590,9 @@ try { archiveSweep(); } catch (e) { console.error("archive sweep: " + e.message)
 setInterval(() => { try { archiveSweep(); } catch (e) { console.error("archive sweep: " + e.message); } }, ARCHIVE_SWEEP_MS).unref();
 
 server.listen(PORT, HOST, () => {
-  console.log(`Absol on http://${HOST}:${PORT}  (dir: ${root()})`);
-  console.log(`tunnel:  ssh -L ${PORT}:localhost:${PORT} <this-box>  ->  http://localhost:${PORT}`);
+  const port = server.address().port;
+  console.log(`omp-board on http://${HOST}:${port}  (dir: ${root()})`);
+  console.log(`tunnel:  ssh -L ${port}:localhost:${port} <this-box>  ->  http://localhost:${port}`);
 });
 
 server.on("error", (err) => {
@@ -566,12 +608,12 @@ server.on("error", (err) => {
 // ---- the page: client-side render from /api/board, edits POST to /api/edit ----
 const PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Absol</title>
+<title>omp-board</title>
 <link rel="stylesheet" href="/assets/board.css">
 </head><body>
 <header>
   <span class="mark"></span>
-  <h1>Absol</h1>
+  <h1>omp-board</h1>
   <span class="dot" id="dot" title="live">&#9679;</span>
   <span class="khint" id="khbtn" title="keyboard shortcuts">? keys</span>
   <span class="khint" id="notifbtn" title="desktop pop-ups when a session needs you (approval prompt, question, finished turn)">&#128276; desktop alerts: off</span>
@@ -624,7 +666,7 @@ const DETAIL = `<!doctype html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="/assets/vendor/katex.min.css">
 </head><body>
 <header>
-  <div class="crumb"><a href="/">&#8592; Absol</a> <span class="khint" id="toolstog" title="expand/collapse reasoning (t)">reasoning: hidden</span> <span class="khint" id="khbtn" title="keyboard shortcuts">? keys</span></div>
+  <div class="crumb"><a href="/" target="_top">&#8592; omp-board</a> <span class="khint" id="toolstog" title="expand/collapse reasoning (t)">reasoning: hidden</span> <span class="khint" id="khbtn" title="keyboard shortcuts">? keys</span></div>
   <h1 id="title">&hellip;</h1>
   <div class="meta" id="meta"></div>
 </header>

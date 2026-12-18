@@ -3,6 +3,7 @@
 // Pure, dependency-free. Also exposes cost/compaction signals so the UI can
 // show what a resume will re-prefill and offer a compacted (cheaper) path.
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -32,13 +33,15 @@ function imagesOf(content) {
 //  tokens   = best-known context size (what a full resume re-prefills)
 //  compaction = { summary, shortSummary } | null   (omp's own latest rollup)
 export function parseSession(jsonl) {
-  const lines = String(jsonl).split("\n").filter((l) => l.trim());
+  const lines = String(jsonl).split("\n");
   let title = "session", cwd = "";
   let tokens = 0, promptTokens = 0, cost = 0;
   let compaction = null;
   const turns = [];
   for (const line of lines) {
+    if (!line) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
+    if (!o) continue;
     if ((o.type === "session" || o.type === "title" || o.type === "title_change") && o.title) title = o.title; // last one wins
     if (o.type === "session" && o.cwd) cwd = String(o.cwd);
     if (o.type === "compaction") {
@@ -59,6 +62,7 @@ export function parseSession(jsonl) {
     if (role === "user") {
       blocks.push({ t: "text", text: textOf(m.content) }, ...imagesOf(m.content));
     } else if (role === "assistant") {
+      if (typeof m.content === "string") blocks.push({ t: "text", text: m.content });
       for (const b of Array.isArray(m.content) ? m.content : []) {
         if (!b || !b.type) continue;
         if (b.type === "thinking") blocks.push({ t: "thinking", text: b.thinking || "" });
@@ -68,7 +72,9 @@ export function parseSession(jsonl) {
     } else if (role === "toolResult") {
       blocks.push({ t: "result", toolName: m.toolName || "", isError: !!m.isError, text: textOf(m.content) }, ...imagesOf(m.content));
     } else continue;
-    turns.push({ i: turns.length, role, ts, model: m.model || "", blocks });
+    const turn = { i: turns.length, role, ts, model: m.model || "", blocks };
+    if (role === "assistant" && m.usage?.output_tokens != null) turn.outputTokens = m.usage.output_tokens;
+    turns.push(turn);
   }
   return { title, cwd, turns, tokens, promptTokens: promptTokens || tokens, cost, compaction };
 }
@@ -93,7 +99,7 @@ export function compactPrompt(parsed, commentBlock) {
   return parts.join("\n\n---\n\n");
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (fileURLToPath(import.meta.url) === process.argv[1]) {
   const f = process.argv[2];
   if (!f) { console.error("usage: node session-parse.mjs <session.jsonl>"); process.exit(2); }
   const p = parseSession(readFileSync(f, "utf8"));

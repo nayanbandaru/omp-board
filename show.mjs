@@ -17,7 +17,7 @@ function draw() {
   const w = process.stdout.columns || 100;
   process.stdout.write("\x1b[2J\x1b[H"); // clear
   const counts = STATUSES.map((s) => `${s}:${tasks.filter((t) => t.status === s).length}`).join("  ");
-  console.log(`${C.bold}TODO BOARD${C.reset}  ${C.dim}${board.tasks.length} tasks   ${counts}${C.reset}`);
+  console.log(`${C.bold}omp-board${C.reset}  ${C.dim}${board.tasks.length} tasks   ${counts}${C.reset}`);
   console.log(C.dim + "-".repeat(Math.min(w, 100)) + C.reset);
   if (!tasks.length) console.log(C.dim + "  (empty — append events to populate)" + C.reset);
   for (const t of tasks) {

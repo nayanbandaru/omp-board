@@ -1,29 +1,23 @@
-# DESIGN.md — todo-board
+# DESIGN.md — omp-board
 
 Design system for this project. **Read this before touching any UI in `server.mjs`.**
 It exists so every agent session produces consistent surfaces instead of generic slop.
 When you add or change UI, obey the token layer and the structural rules below; do not
 invent a second convention beside an existing one.
 
-The whole UI is two inlined HTML templates inside `server.mjs`: `PAGE` (the board home)
-and `DETAIL` (the per-task transcript/review page). No framework, no build step, no
-dependencies — vanilla DOM + template strings. Keep it that way.
+`server.mjs` serves two HTML shells: `PAGE` (board) and `DETAIL` (transcript/review).
+Their scripts and styles live in `public/board.{js,css}` and `public/detail.{js,css}`.
 
 ---
 
 ## Hard constraints (non-negotiable)
 
-- **Zero dependencies. Node 18. No build step.** Everything ships as strings in `server.mjs`.
+- **Zero runtime dependencies. Node 18+. No build step.** Use the DOM and static assets.
   Do not add React/Tailwind/bundlers. If you reach for a library, you are doing it wrong.
 - **CSS custom properties only.** Components read `var(--…)`. Never hardcode a hex in a
   component rule. New color need? It already exists in the ramp below — use it. If it truly
-  doesn't, add it to `:root` in **both** templates, then reference the var.
-- **No backticks and no `${}` inside the `PAGE`/`DETAIL` `<script>` bodies.** Those scripts live
-  inside a backtick-delimited template literal. The only allowed `${}` is the single
-  intended `${JSON.stringify(STATUSES)}`. Build strings with `'…' + x + '…'` concatenation.
-  If you need a literal backtick in client JS, use `var BT = String.fromCharCode(96)`.
-- **Both templates carry their own copy of `:root` and shared CSS.** Changing a token or a
-  shared component style means editing PAGE **and** DETAIL. They must not drift.
+  doesn't, add it to `:root` in **both** stylesheets, then reference the var.
+- Keep client logic in `public/`, not inside server-side template strings.
 - **Escape all user/agent text** through `esc()` before inserting into innerHTML. Every title,
   note, quote, tool arg, transcript block is untrusted.
 
@@ -86,7 +80,7 @@ float     var(--bg2) + shadow           dialog (#artdlg), help overlay (#kh), ta
 Radius scale: `7px` chips/controls · `8–9px` buttons/inputs · `10–14px` cards/panels/dialogs.
 Shadows only on `float`. Panels and controls are flat with a hairline border.
 
-### Density layer (the customizability lever — currently one setting)
+### Density layer (proposed)
 
 Density is meant to be **one global control**, not a per-component prop. The intended model:
 a single `data-density="comfortable|compact"` attribute on `<body>` remaps a small set of
@@ -122,9 +116,8 @@ components.**
 
 ### Session rail state model
 
-A session shows exactly one state via one accent: **running** (`--ye`, spinner + glow),
-**interrupted** (`--or`, `⏸` badge + border), **idle/normal** (no accent), **done/dropped**
-(dimmed, `.dn`). That is the whole vocabulary. Do not add a fifth colored state.
+Running uses `--ye`, interrupted and waiting use attention badges, and done or
+dropped tasks move to the collapsed list.
 
 ### Provenance stays attached
 
@@ -157,7 +150,7 @@ Keep it that way: no per-comment auto-send, no silent submission.
 | Hero metric | `.hero .stat` | big tabular number + uppercase label + 3px accent bar |
 | Session card | `.card` (`.running`/`.intr`/`.dn`) | status select, spinner/badge, pchip, resume/open, `.exp` details |
 | Roadmap row | `.ritem` | pchip + title + `.ractions` (start/open/notes/status/drop) |
-| Done row | `.drow` | status pill + strikethrough title + open + delete |
+| Done row | `.drow` | status pill + strikethrough title + open + restore |
 | Status select | `select.st.st-<status>` | the one editable status control; colors per status |
 | Priority chip | `.pchip.p0..p3` | p0=red p1=orange, text/border only |
 | Badge | `.badge`, `.ibadge` | interrupted/running markers |
@@ -190,21 +183,13 @@ innerHTML on poll); never bind a plain letter that shadows normal typing outside
 
 ---
 
-## 6. Verification norms (headless box — no browser)
+## 6. Verification
 
-There is no Chromium here. Prove UI work without eyeballing:
-
-- `node --check server.mjs` for the module.
-- Extract the client `<script>` from served HTML (`fetch` the page, regex the script, write a
-  temp `.js`, `node --check` it). This catches client-JS syntax errors the module check misses.
-- Curl/`fetch` the endpoints and assert on the returned HTML/JSON (markup present, escaping
-  applied, classes wired).
-- Logic with real behavior (idle cap, fold, markdown) → an isolated integration test against a
-  temp `TODO_BOARD_DIR` and a fake `OMP_BIN`, asserting observable state. Throwaway; delete after.
-- The guardrail blocks `curl … | node` (remote-exec pattern). Use `node -e` with global `fetch`
-  and write to a temp file instead of piping.
-
-State visual verification could not be performed and say why; never claim a look you didn't see.
+- Run `npm test` and syntax-check changed client scripts with `node --check`.
+- Use a temporary `TODO_BOARD_DIR` for server and browser checks. For worker
+  lifecycle tests, set `OMP_BIN` to a disposable executable, not a real agent.
+- Exercise affected pages in a browser when available. Check both direct task
+  navigation and the board overlay; report any limits on visual verification.
 
 ---
 
