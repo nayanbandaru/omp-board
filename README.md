@@ -80,20 +80,26 @@ omp reads hooks at start-up, so already-running sessions need a restart.
 
 ## How review delivery works
 
-- **Session open in a terminal** (card shows *in terminal*): the hook in that
-  omp process heartbeats `live/<task>.json` every 3s. A review is dropped in
-  `inbox/<task>/` and the hook submits it **into that terminal** as your next
-  message (queued behind the current turn if the agent is busy). Board and
-  terminal share one transcript.
-- **No live terminal:** the server runs `omp -p --resume <transcript>` in the
-  background and streams the reply into the page. If the transcript is locked
-  by another omp process, omp writes a forked copy; the board follows that
-  fork so the reply still lands in the chat. Each run's raw stdout is also kept
-  as an artifact.
-- Reviews sent while a board worker is busy queue in memory. Let the queue
-  finish before restarting the server.
-- Tip: to keep one thread, close a session's terminal before reviewing it from
-  the board, or start (or resume) the session after installing so it links.
+- **In terminal:** board and terminal share the same conversation. Type in
+  **Message this session** or submit comments. **Queue** (Cmd/Ctrl+Enter)
+  waits for idle. **Send now** steers the agent at its next opportunity and
+  can interrupt work in progress. It does not undo work already performed.
+- **Pending** shows the origin and text of waiting prompts. Cancel a row
+  before delivery; after the terminal or worker claims it, cancellation is
+  no longer available. If the terminal goes away, its pending prompts stay
+  in the inbox for that session, not a new background run.
+- In a linked, busy terminal, ordinary text submissions (Enter or Ctrl+Enter)
+  join the shared queue. Use `/board now <message>` to steer instead. Idle
+  text with no backlog goes straight to omp. Other commands, attachments and
+  native queue shortcuts stay under omp's control, outside the shared queue.
+  Restart existing terminals with `/restart` to load the new hook. Older
+  hooks and Remote support basic delivery, not live steering controls.
+- **No linked terminal:** the board asks before resuming in the background,
+  since omp may fork the transcript. Compact resume starts a separate
+  conversation. The board follows the resulting session. With a board
+  worker active, **Send now** asks before stopping that worker and starting
+  your message next. Other pending worker prompts stay in memory; let them
+  finish before restarting the board.
 
 ## In-session commands
 
@@ -103,6 +109,7 @@ The hook adds `/board` inside omp:
 /board list | add <title> | claim <t_id> | task <new title> | note <text> | log <text>
 /board attach <path> [kind] | figure <png> [caption]
 /board status <todo|doing|blocked|done> | done | block
+/board queue [message] | now <message> | cancel <pending id>
 ```
 
 It also injects the open backlog into each turn's context (~600 tokens).
@@ -144,6 +151,7 @@ lib.mjs             paths, appendEvent, readAllEvents, fold
 session-parse.mjs   omp .jsonl -> turns, tokens, images, cwd
 session-render.mjs  export a transcript as standalone, script-free HTML
 prompts.mjs         prompt builders for board-launched runs
+inbox.mjs           shared terminal prompt queue, delivery and cancellation
 attach.mjs          attach an artifact to a task
 append.mjs          CLI write helper (add|update|note|drop)
 show.mjs            terminal view (node show.mjs [--watch])

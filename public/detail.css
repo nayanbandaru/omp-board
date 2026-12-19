@@ -149,14 +149,28 @@
   .qcx{cursor:pointer;font-size:11px;color:var(--tx2)}.qcx:hover{color:var(--re)}
   /* floating selection button */
   #selbtn{position:fixed;display:none;z-index:20;background:var(--mg);color:var(--bg);border:0;border-radius:9px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer;box-shadow:0 3px 12px #000c}
+  #prompt{box-sizing:border-box;width:100%;min-height:56px;resize:vertical;margin:2px 0 12px;padding:10px 12px;border:1px solid var(--ui3);border-radius:10px;background:var(--bg2);color:var(--hi);font:inherit;scroll-margin-bottom:150px}
+  #prompt:focus{outline:2px solid var(--cy);outline-offset:2px}
+  #pending{margin-top:6px;background:var(--bg2);border:1px solid var(--ui2);border-radius:10px;font-size:12px;overflow:hidden}
+  #pending summary{cursor:pointer;padding:0 12px;line-height:40px;color:var(--hi);font-weight:600}
+  #pendingList{max-height:23vh;overflow-y:auto}
+  .pending-row{display:flex;align-items:center;gap:10px;padding:0 6px 0 12px;border-top:1px solid var(--ui2)}
+  .pending-row .origin{color:var(--cy);font-weight:600}
+  .pending-text{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pending-state{color:var(--tx2)}
+  .pending-row button{background:none;color:var(--re);border:0;border-radius:7px;cursor:pointer;font:inherit;min-height:40px;padding:0 10px}
+  .pending-row button:hover{background:var(--ui);color:var(--hi)}
+  .pending-row button:active,button.send:active{scale:.96}
   /* review bar */
-  #bar{position:fixed;left:0;right:0;bottom:0;background:#101616fa;border-top:1px solid var(--ui2);padding:10px 16px;display:none;gap:14px;align-items:center;z-index:8}
+  #bar{position:fixed;left:0;right:0;bottom:0;background:#101616fa;border-top:1px solid var(--ui2);padding:8px 16px;display:none;gap:6px 10px;align-items:center;flex-wrap:wrap;z-index:8}
   #bar.show{display:flex}
   #bar .n{font-weight:600;color:var(--hi)}#bar .est{color:var(--tx2);font-size:12px}
   #bar label{color:var(--tx);font-size:12px;display:flex;gap:5px;align-items:center;cursor:pointer}
   #bar label:has(#compact:disabled){display:none}
   #bar .sp{margin-left:auto}
-  button.send{background:var(--gr);color:var(--bg);border:0;border-radius:8px;padding:8px 15px;font-size:13px;font-weight:700;cursor:pointer}
+  button.send{background:var(--gr);color:var(--bg);border:0;border-radius:8px;padding:8px 15px;font-size:13px;min-height:40px;font-weight:700;cursor:pointer}
+  button.send.now,.artreply .arsend.artnow{background:var(--ui);color:var(--hi);border:1px solid var(--ui3)}
+  #bar:has(#send[hidden]) :is(label,.est,.kbd){display:none}
   button.send:disabled{opacity:.5;cursor:default}
   #barmsg{color:var(--ye);font-size:12px}
   /* import */
@@ -242,7 +256,7 @@
   @media(max-width:1000px){
     #bar{flex-wrap:wrap;gap:5px 8px;padding:7px 10px}
     #bar .kbd,#barmsg:empty{display:none}
-    #bar .send{margin-left:auto;min-height:40px}
+    #bar .send{min-height:40px}
     #barmsg{overflow-wrap:anywhere}
   }
   @media(max-height:480px){

@@ -4,6 +4,8 @@ var comments = new Map();        // cid -> {turn, quote|null, ref, text}
 var seenArt = new Set();
 var sessionTag = '', running = false, terminal = false, sess = null, pendingSel = null, qid = 0;
 var titleRev = -1, savingTitle = false, reviewTimer = 0;
+const composer=document.getElementById('prompt');
+let sharedQueue=false, busy=false, sending=false, pendingKey='', queueVersion=0;
 var figs=[], figMap={}, figSig=''; var IMGX=/^(png|webp|jpg|jpeg|gif|svg)$/;
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
 function when(ts){ const date=new Date(ts); return Number.isFinite(date.getTime()) ? date.toLocaleString() : ''; }
@@ -411,6 +413,10 @@ function renderTranscript(){
   var r = document.getElementById('review');
   if(!sess || !sess.hasSession){
     curGroups=[]; renderRail();
+    if(sess?.linked){
+      r.innerHTML='<h2 class="sec">Transcript</h2><p>Connected to the terminal. The transcript will appear after the first reply.</p>';
+      return;
+    }
     r.innerHTML = '<h2 class="sec">session</h2><div id="imp">No omp session attached to this task.'
       + '<input id="imppath" placeholder="~/.omp/agent/sessions/&lt;dir&gt;/&lt;session&gt;.jsonl (absolute path)" spellcheck="false">'
       + '<button id="impgo">Attach &amp; review</button> <span id="impmsg"></span></div>';
@@ -445,6 +451,7 @@ async function doImport(){
 
 /* ---- comment interactions ---- */
 function hasDrafts(){
+  if(composer.value.trim()) return true;
   var h1=document.getElementById('title');
   if(savingTitle || h1.dataset.unsaved || (document.activeElement===h1 && titleValue(h1)!==h1.dataset.saved)) return true;
   for(var c of comments.values()) if(c.text.trim()) return true;
@@ -530,45 +537,111 @@ document.getElementById('selbtn').onclick = function(){
   pendingSel=null; this.style.display='none'; window.getSelection().removeAllRanges();
 };
 
+function showQueue(data){
+  sharedQueue=data.sharedQueue;
+  busy=data.busy;
+  const panel=document.getElementById('pending'), list=document.getElementById('pendingList');
+  const key=JSON.stringify(data.pending);
+  if(key===pendingKey) return;
+  pendingKey=key;
+  panel.hidden=!data.pending.length;
+  document.getElementById('pendingCount').textContent=data.pending.length+' pending';
+  list.innerHTML=data.pending.map(item=>{
+    const state=item.waiting?'Waiting for terminal':item.mode==='now'?'Send now':'Queued';
+    const origin=item.origin==='terminal'?'Terminal':item.origin==='phone'?'Phone':'Board';
+    return '<div class="pending-row"><span class="origin">'+origin+'</span>'
+      +'<span class="pending-text" title="'+esc(item.text)+'">'+esc(item.text)+'</span>'
+      +'<span class="pending-state">'+state+'</span><button data-cancel="'+esc(item.id)+'" aria-label="Cancel '+esc(item.text.slice(0,60))+'">Cancel</button></div>';
+  }).join('');
+}
+async function refreshQueue(){
+  const version=++queueVersion;
+  const data=await (await fetch('/api/task/'+ID)).json();
+  if(data.task && version===queueVersion){
+    running=!!data.running; terminal=!!data.terminal;
+    showQueue(data); updateBar();
+  }
+}
+document.getElementById('pendingList').onclick=async e=>{
+  const btn=e.target.closest('[data-cancel]');
+  if(!btn) return;
+  btn.disabled=true;
+  try{
+    const result=await (await fetch('/api/cancel-prompt',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:ID,id:btn.dataset.cancel})})).json();
+    if(!result.ok) alert(result.error);
+    await refreshQueue();
+  }catch(error){ alert(error.message); }
+  finally{ btn.disabled=false; }
+};
+async function submitPrompt(payload, mode){
+  if(mode==='now' && terminal && !confirm('Steer the terminal now? This can interrupt work in progress.')) return null;
+  const request={taskId:ID,session:sess?.path,mode,compact:!terminal && document.getElementById('compact').checked,...payload};
+  const post=async()=> (await fetch('/api/review',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(request)})).json();
+  let result=await post();
+  if(result.confirmation){
+    if(!confirm(result.error)) return null;
+    request.confirmation=result.confirmation;
+    result=await post();
+  }
+  if(!result.ok) throw new Error(result.error);
+  refreshQueue().catch(e=>console.error('Queue refresh:',e));
+  if(!result.queued) return 'Background run started';
+  if(mode==='now') return result.target==='terminal'?'Steer requested':'Stopping run · your message is next';
+  return result.target==='terminal'?'Queued for terminal':'Queued after current run';
+}
 function updateBar(){
   var n=0; comments.forEach(function(c){ if(c.text.trim()) n++; });
-  var bar = document.getElementById('bar');
-  bar.classList.toggle('show', n>0 || !!reviewTimer);
-  document.getElementById('barn').textContent = n+' comment'+(n===1?'':'s');
+  const prompt=!!composer.value.trim(), active=n>0 || prompt;
+  const bar=document.getElementById('bar');
+  bar.classList.toggle('show',active || !!reviewTimer || sending);
+  document.getElementById('barn').textContent=[prompt?'Message':'',n?n+' comment'+(n===1?'':'s'):''].filter(Boolean).join(' + ');
+  document.getElementById('barn').hidden=!active;
+  const canInterrupt=running || sharedQueue;
+  document.getElementById('sendNow').hidden=!canInterrupt || !active;
+  document.getElementById('sendNow').disabled=sending;
+  document.getElementById('send').hidden=!active;
+  document.getElementById('send').disabled=sending;
+  document.getElementById('send').textContent=canInterrupt?'Queue':'Send';
+  document.querySelectorAll('.artnow').forEach(btn=>{
+    btn.hidden=!canInterrupt;
+    btn.nextElementSibling.textContent=canInterrupt?'Queue':'Reply';
+  });
   var compact=document.getElementById('compact');
   compact.disabled=terminal;
   var tok = (sess && (sess.promptTokens||sess.tokens)) || 0;
   document.getElementById('barest').textContent = terminal
-    ? 'delivers to your open terminal session'
+    ? sharedQueue ? (busy?'Terminal busy · queue waits for idle':'Linked terminal · ready') : 'Linked · basic delivery only'
     : compact.checked ? 'compact resume — recent context + comments'
     : 'full resume — re-prefills ~'+kfmt(tok)+' tokens (cold)';
 }
 document.getElementById('compact').addEventListener('change', updateBar);
 
-document.getElementById('send').onclick = async function(){
+composer.addEventListener('input',updateBar);
+document.getElementById('sendNow').onclick=()=>sendDraft('now');
+document.getElementById('send').onclick=()=>sendDraft('queue');
+async function sendDraft(mode){
+  if(sending) return;
   if(sessionConflict){ document.getElementById('barmsg').textContent='Transcript changed. Copy and clear your draft comments to reload.'; return; }
   var sent=new Map();
   comments.forEach(function(c,cid){ if(c.text.trim()) sent.set(cid,{turn:c.turn,ref:c.ref,text:c.text,quote:c.quote||undefined}); });
-  if(!sent.size) return;
+  const prompt=composer.value.trim();
+  if(!sent.size && !prompt) return;
   clearTimeout(reviewTimer); reviewTimer=0;
-  var btn=this; btn.disabled=true; var msg=document.getElementById('barmsg'); msg.textContent='sending…';
-  var list=Array.from(sent.values());
-  var compact=!terminal && document.getElementById('compact').checked;
+  sending=true; updateBar();
+  const msg=document.getElementById('barmsg'); msg.textContent='Sending…';
   try{
-    var res = await (await fetch('/api/review',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:ID,comments:list,compact:compact})})).json();
-    if(res.ok){
-      sent.forEach(function(c,cid){
-        var draft=comments.get(cid);
-        if(draft && draft.turn===c.turn && draft.text===c.text) removeComment(cid);
-      });
-      msg.textContent = res.delivered==='terminal' ? 'sent to your terminal session (pid '+res.pid+')' : res.queued ? 'queued — runs after the current session finishes' : 'sent — agent is resuming…';
-      reviewTimer=setTimeout(function(){ reviewTimer=0; msg.textContent=''; updateBar(); },4000);
-      updateBar();
-    }
-    else { msg.textContent = res.error || 'failed'; }
-  }catch(e){ msg.textContent='error: '+e.message; }
-  btn.disabled=false;
-};
+    const status=await submitPrompt({prompt,comments:Array.from(sent.values())},mode);
+    if(!status){ msg.textContent=''; return; }
+    if(composer.value.trim()===prompt) composer.value='';
+    sent.forEach(function(c,cid){
+      var draft=comments.get(cid);
+      if(draft && draft.turn===c.turn && draft.text===c.text) removeComment(cid);
+    });
+    msg.textContent=status;
+    reviewTimer=setTimeout(function(){ reviewTimer=0; msg.textContent=''; updateBar(); },4000);
+  }catch(e){ msg.textContent=e.message; }
+  finally{ sending=false; updateBar(); }
+}
 
 /* ---- review focus, keyboard nav, turn-index rail ---- */
 var kidx = -1, railRaf = 0;
@@ -678,7 +751,11 @@ async function loadSession(path){
     next=await r.json();
   }
   sessionConflict=false;
-  if(sess && !sess.hasSession && !next.hasSession) return false;
+  if(!next.hasSession){
+    next.linked=!!path && terminal;
+    next.path=path;
+    if(sess && !sess.hasSession && sess.linked===next.linked && sess.path===path) return false;
+  }
   if(editingTranscript()) return false;
   if(sess && sess.hasSession && comments.size){
     var obsolete=[];
@@ -718,7 +795,9 @@ async function addArtifact(a){
   else if(isMd){ var host=document.createElement('div'); host.className='body prose'; host.innerHTML='loading&#8230;'; wrap.appendChild(host); try{ host.innerHTML=md(await (await fetch('/artifact/'+ID+'/'+a.art)).text()); }catch(e){ host.textContent='[unreadable]'; } }
   else { var pre=document.createElement('pre'); pre.className='body'; pre.textContent='loading…'; wrap.appendChild(pre); try{ pre.textContent=await (await fetch('/artifact/'+ID+'/'+a.art)).text(); }catch(e){ pre.textContent='[unreadable]'; } }
   var rep=document.createElement('div'); rep.className='artreply'; rep.hidden=true; rep.setAttribute('data-art',a.art);
-  rep.innerHTML='<textarea placeholder="respond to this artifact &mdash; sent to the agent as a prompt to resume"></textarea><div class="arrow"><button class="arsend">reply to agent &rarr;</button><span class="armsg"></span></div>';
+  rep.innerHTML='<textarea placeholder="Reply to this artifact"></textarea><div class="arrow"><button class="arsend artnow" hidden>Send now</button><button class="arsend">Reply</button><span class="armsg"></span></div>';
+  rep.querySelector('.artnow').hidden=!running && !sharedQueue;
+  if(running || sharedQueue) rep.querySelector('.artnow').nextElementSibling.textContent='Queue';
   wrap.appendChild(rep);
   document.getElementById('arts').appendChild(wrap);
 }
@@ -745,17 +824,15 @@ async function sendArtReply(btn){
   var text=String(ta.value||'').trim(); if(!text){ msg.textContent='write a reply first'; return; }
   var m=artMeta[art]||{}; var lastTurn=(sess&&sess.turns&&sess.turns.length)?sess.turns.length-1:0;
   var comment={turn:lastTurn, ref:'re: '+(m.title||'artifact'), quote:'artifact: '+(m.title||art), text:text};
-  var compact=!terminal && document.getElementById('compact').checked;
-  btn.disabled=true; msg.textContent='sending…';
+  const actions=box.querySelectorAll('.arsend');
+  actions.forEach(action=>action.disabled=true);
+  msg.textContent='Sending…';
   try{
-    var res=await (await fetch('/api/review',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:ID,comments:[comment],compact:compact})})).json();
-    if(res.ok){
-      if(ta.value.trim()===text) ta.value='';
-      msg.textContent=res.delivered==='terminal'?'sent to terminal':res.queued?'queued':'sent — agent resuming…';
-    }
-    else { msg.textContent=res.error||'failed'; }
-  }catch(e){ msg.textContent='error: '+e.message; }
-  btn.disabled=false;
+    const status=await submitPrompt({comments:[comment]},btn.classList.contains('artnow')?'now':'queue');
+    if(status && ta.value.trim()===text) ta.value='';
+    msg.textContent=status||'';
+  }catch(e){ msg.textContent=e.message; }
+  finally{ actions.forEach(action=>action.disabled=false); }
 }
 document.getElementById('docx').onclick=function(){ document.getElementById('docov').close(); };
 document.getElementById('docov').addEventListener('click', function(e){ if(e.target.id==='docov') e.currentTarget.close(); });
@@ -792,13 +869,16 @@ var firstScroll=false;
 var transcriptDirty=false;
 async function tick(){
   try{
+    const version=++queueVersion;
     var r = await fetch('/api/task/'+ID);
     if(r.status===404){ document.getElementById('title').textContent='(no such task)'; return; }
     if(!r.ok) throw new Error('Task: HTTP '+r.status);
     var d=await r.json();
     var following=running || terminal || d.running || d.terminal;
     running=!!d.running; terminal=!!d.terminal;
+    if(version===queueVersion) showQueue(d);
     if(!editingTranscript() && await loadSession(d.task.session)) transcriptDirty=true;
+    composer.hidden=!sess?.hasSession && !sess?.linked && !composer.value;
     header(d.task,d.rev);
     var arts=d.task.artifacts||[];
     var imgs=arts.filter(function(a){ return IMGX.test(a.format||''); });
@@ -814,7 +894,7 @@ async function tick(){
   }catch(e){
     document.getElementById('meta').textContent='Refresh failed: '+e.message;
   }
-  setTimeout(tick, running ? 1500 : 2500);
+  setTimeout(tick, running || terminal ? 1200 : 2500);
 }
 tick();
 

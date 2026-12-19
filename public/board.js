@@ -523,8 +523,13 @@ async function runTask(id, title){
     } else if(document.querySelector('[data-id="'+CSS.escape(id)+'"] [data-unsaved]')){
       alert('Save your changes before starting this session.'); return;
     }
-    var r=await fetch('/api/spawn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:id})});
-    var d=await r.json();
+    const spawn=confirmation=>fetch('/api/spawn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({taskId:id,confirmation})});
+    var r=await spawn(), d=await r.json();
+    if(d.confirmation){
+      if(!confirm(d.error)) return;
+      r=await spawn(d.confirmation);
+      d=await r.json();
+    }
     if(!d.ok) alert('Cannot run: '+(d.error||('HTTP '+r.status)));
     syncBoard(d);
   }catch(e){ alert('spawn request failed: '+e.message); }

@@ -8,7 +8,7 @@
 // server itself is never exposed on the box's public interface.
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { readFileSync, writeFileSync, renameSync, existsSync, readdirSync, mkdirSync, statSync, realpathSync, openSync, readSync, closeSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdirSync, statSync, realpathSync, openSync, readSync, closeSync } from "node:fs";
 import { join, sep, dirname, isAbsolute, extname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,7 @@ import { attach } from "./attach.mjs";
 import { parseSession, compactPrompt } from "./session-parse.mjs";
 import { commentBlock, freshPrompt } from "./prompts.mjs";
 import { describeSession } from "./session-info.mjs";
+import * as inbox from "./inbox.mjs";
 
 const PORT = Number(process.env.TODO_BOARD_PORT || 8787);
 const HOST = "127.0.0.1";
@@ -33,7 +34,7 @@ const IDLE_MS = (Number(process.env.TODO_BOARD_IDLE_MIN) || 30) * 60_000;
 const ARCHIVE_DAYS = Number(process.env.TODO_BOARD_ARCHIVE_DAYS ?? 3);
 const ARCHIVE_SWEEP_MS = 15 * 60_000;
 const OPENED_THROTTLE_MS = 10 * 60_000;
-const running = new Set();
+const running = new Map(); // only board-owned children may be interrupted
 const queue = new Map(); // taskId -> pending reviews in submission order
 
 // Bound the LRU by source bytes. A large transcript can still be read without
@@ -78,7 +79,7 @@ function snapshot() {
     const link = terminalLink(t.id);
     if (link) live[t.id] = { pid: link.pid };
   }
-  return { rev: events.length, board, spawning: [...running], cap: MAX_SPAWN, live };
+  return { rev: events.length, board, spawning: [...running.keys()], cap: MAX_SPAWN, live };
 }
 
 // ---- terminal link: deliver board input into the live terminal session ----
@@ -96,12 +97,39 @@ function terminalLink(taskId) {
     return L;
   } catch { return null; }
 }
-function deliverToTerminal(taskId, text, label) {
-  const box = join(root(), "inbox", taskId);
-  mkdirSync(box, { recursive: true });
-  const name = `${Date.now()}_${genId().slice(2)}.json`;
-  writeFileSync(join(box, name + ".tmp"), JSON.stringify({ text, label }));
-  renameSync(join(box, name + ".tmp"), join(box, name)); // hook only reads *.json: never sees a partial write
+function queueState(t) {
+  const link = terminalLink(t.id);
+  const pending = inbox.pending(t.id).map(item => ({
+    id: item.id, origin: item.origin || "board", mode: item.mode || "queue",
+    text: (item.preview || item.text).slice(0, 500),
+    waiting: !link || (item.file && item.file !== link.file),
+  }));
+  for (const item of queue.get(t.id) || []) {
+    pending.push({ id: item.id, origin: "board", mode: item.mode, text: item.preview.slice(0, 500) });
+  }
+  return { pending, terminal: !!link, sharedQueue: !!link?.queue, busy: running.has(t.id) || !!link?.busy };
+}
+
+function cancelPrompt(taskId, id) {
+  const items = queue.get(taskId);
+  const index = items?.findIndex(item => item.id === id) ?? -1;
+  if (index < 0) return inbox.cancel(taskId, id);
+  items.splice(index, 1);
+  if (!items.length) queue.delete(taskId);
+  return true;
+}
+
+// Recheck the target at submission, not just when the page last polled.
+function confirmBackground(t, payload) {
+  if (!t?.session || t.origin_session === "remote") return;
+  const worker = running.get(t.id);
+  const interrupt = worker && payload.mode === "now";
+  const key = JSON.stringify([t.session, !!payload.compact, interrupt ? worker.child.pid : null]);
+  if (payload.confirmation === key) return;
+  const action = interrupt ? "Stop the current background run? Work already performed cannot be undone. " : "";
+  const warning = payload.compact ? "Compact resume starts a separate conversation with reduced context."
+    : "A background resume may fork this conversation. The board will follow the new copy, not your original terminal.";
+  return { ok: false, code: 409, confirmation: key, error: action + warning + " Continue?" };
 }
 
 // ---- human edits -> events on the 'human' segment (single writer = this proc) ----
@@ -297,7 +325,7 @@ async function runSession(t, { mode = "task", promptOverride = null, resumePath 
     child = spawn(OMP, args, { cwd: root(), env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     // ENOENT and EACCES arrive as 'error', not 'exit'. Reserve the slot
     // before awaiting launch, and only mark the task doing after success.
-    running.add(taskId);
+    running.set(taskId, { child });
     await once(child, "spawn");
   } catch (e) {
     running.delete(taskId);
@@ -315,7 +343,7 @@ async function runSession(t, { mode = "task", promptOverride = null, resumePath 
   const binder = setInterval(() => { try { bind(locate()); } catch {} }, 1500);
   binder.unref();
 
-  let out = "", lastActivity = Date.now(), interrupted = false, lastFileM = 0;
+  let out = "", lastActivity = Date.now(), interrupted = "", lastFileM = 0;
   const cap = (d) => { lastActivity = Date.now(); out += d; if (out.length > 4_000_000) out = out.slice(-4_000_000); };
   child.stdout.setEncoding("utf8").on("data", cap);
   child.stderr.setEncoding("utf8").on("data", cap);
@@ -327,18 +355,26 @@ async function runSession(t, { mode = "task", promptOverride = null, resumePath 
   // kill on idle: no activity for IDLE_MS. Activity = stdout OR transcript growth,
   // so an agent mid-tool-call (quiet on stdout but still writing turns) is never
   // mistaken for idle and killed.
+  const worker = running.get(taskId);
+  worker.interrupt = reason => {
+    if (interrupted || !child.kill("SIGTERM")) return false;
+    interrupted = reason;
+    clearInterval(idle);
+    worker.killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }, 5000);
+    worker.killTimer.unref();
+    return true;
+  };
   const idle = setInterval(() => {
     try { if (bound) { const mt = statSync(bound).mtimeMs; if (mt > lastFileM) { lastFileM = mt; lastActivity = Date.now(); } } } catch {}
     if (Date.now() - lastActivity >= IDLE_MS) {
-      clearInterval(idle);
-      interrupted = true;
-      try { child.kill("SIGTERM"); } catch {}
-      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 5000).unref();
+      worker.interrupt(`${Math.round(IDLE_MS / 60000)}m idle cap hit (no assistant activity)`);
     }
   }, Math.max(1000, Math.min(30_000, IDLE_MS)));
   idle.unref();
   child.once("close", (exitCode) => {
-    clearInterval(idle); clearInterval(binder);
+    clearInterval(idle); clearInterval(binder); clearTimeout(worker.killTimer);
     running.delete(taskId);
     try {
       attach("spawner", taskId, "output", `${label || "session"} response${interrupted ? " (interrupted)" : ` (exit ${exitCode})`}`, { body: out || "(no output captured)", format: "text" });
@@ -351,7 +387,7 @@ async function runSession(t, { mode = "task", promptOverride = null, resumePath 
         // don't close it out and keep it in Current Sessions — just flag it as
         // stopped-but-resumable (status is left untouched).
         appendEvent("spawner", { op: "update", id: taskId, interrupted: true });
-        appendEvent("spawner", { op: "log", id: taskId, text: `⏸ interrupted — ${Math.round(IDLE_MS / 60000)}m idle cap hit (no assistant activity); stopped but still open to resume` });
+        appendEvent("spawner", { op: "log", id: taskId, text: `Interrupted — ${interrupted}; stopped but still open to resume` });
       } else {
         appendEvent("spawner", { op: "log", id: taskId, text: `session finished (exit ${exitCode})` });
       }
@@ -362,22 +398,28 @@ async function runSession(t, { mode = "task", promptOverride = null, resumePath 
   appendEvent("spawner", { op: "log", id: taskId, text: `▶ ${verb} omp session${label ? " — " + label : ""} (pid ${child.pid})` });
   return { ok: true, code: 200, pid: child.pid, running: running.size };
 }
-function spawnSession(taskId) {
+function spawnSession(taskId, payload) {
   const t = findTask(taskId);
   const L = terminalLink(taskId);
   if (L) return { ok: false, code: 409, error: `this session is open in a terminal (pid ${L.pid}); continue it there, or send a review from its page` };
+  const warning = confirmBackground(t, payload);
+  if (warning) return warning;
   return t?.session ? runSession(t, { mode: "resume", resumePath: t.session, label: "resume" }) : runSession(t);
 }
 
-async function runReview(t, review) {
-  if (!t?.session || !existsSync(t.session)) return { ok: false, code: 400, error: "task has no associated session" };
+async function runReview(t, review, link) {
+  if (!t?.session || (!link && !existsSync(t.session))) return { ok: false, code: 400, error: "task has no associated session" };
   const id = t.id;
   const { block, compact, label } = review;
-  const link = terminalLink(id);
   if (link) {
-    deliverToTerminal(id, block, label);
-    appendEvent("reviewer", { op: "log", id, text: `${label} sent to terminal (pid ${link.pid})` });
-    return { ok: true, code: 200, delivered: "terminal", pid: link.pid };
+    if (link.file && link.file !== t.session && t.origin_session !== "remote") {
+      return { ok: false, code: 409, error: "The linked terminal changed sessions. Refresh before sending." };
+    }
+    if (!link.queue && review.mode === "now") {
+      return { ok: false, code: 409, error: "This terminal does not support Send now. Restart omp to load the updated hook." };
+    }
+    inbox.enqueue(id, { text: block, label, preview: review.preview, mode: review.mode, origin: "board", file: link.file }, !link.queue);
+    return { ok: true, code: 202, queued: true, target: "terminal" };
   }
   return compact
     ? runSession(t, { mode: "compact", promptOverride: compactPrompt(parseSessionCached(t.session), block), label: label + " (compact)" })
@@ -390,7 +432,7 @@ async function drainReviews(id) {
     const review = pending.shift();
     if (!pending.length) queue.delete(id);
     try {
-      const result = await runReview(findTask(id), review);
+      const result = await runReview(findTask(id), review, terminalLink(id));
       if (result.ok) continue;
       throw new Error(result.error);
     } catch (e) {
@@ -418,7 +460,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/spawn") {
       if (!isTaskId(payload.taskId)) return json(res, 400, { ok: false, error: "invalid task id" });
-      const r = await spawnSession(payload.taskId);
+      const r = await spawnSession(payload.taskId, payload);
       return json(res, r.code, { ...r, ...snapshot() });
     }
     // associate an omp session .jsonl with a task (validated under sessions root)
@@ -426,7 +468,7 @@ const server = createServer(async (req, res) => {
       const taskId = String(payload.taskId || ""); const path = String(payload.path || "");
       if (!findTask(taskId)) return json(res, 404, { ok: false, error: "no such task" });
       if (!underSessions(path)) return json(res, 400, { ok: false, error: "expected a .jsonl file under a sessions directory" });
-      if (running.has(taskId) || terminalLink(taskId)) return json(res, 409, { ok: false, error: "task has an active session" });
+      if (running.has(taskId) || terminalLink(taskId) || inbox.pending(taskId).length) return json(res, 409, { ok: false, error: "task has an active session or pending prompts" });
       appendEvent("importer", { op: "update", id: taskId, session: realpathSync(path) });
       return json(res, 200, { ok: true, ...snapshot() });
     }
@@ -446,28 +488,50 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-cache", etag });
       return res.end(body);
     }
+    if (req.method === "POST" && url.pathname === "/api/cancel-prompt") {
+      const { taskId, id } = payload;
+      if (!isTaskId(taskId) || typeof id !== "string") return json(res, 400, { ok: false, error: "invalid prompt" });
+      if (!cancelPrompt(taskId, id)) return json(res, 409, { ok: false, error: "Already claimed or cancelled. Check the transcript." });
+      return json(res, 200, { ok: true });
+    }
     // review: assembled comments -> prompt -> resume the reviewed session
     if (req.method === "POST" && url.pathname === "/api/review") {
       const t = findTask(String(payload.taskId || ""));
       if (!t) return json(res, 404, { ok: false, error: "no such task" });
-      if (!t.session || !existsSync(t.session)) return json(res, 400, { ok: false, error: "task has no associated session" });
-      const comments = Array.isArray(payload.comments) ? payload.comments : [];
-      if (!comments.length || comments.some(c => typeof c?.text !== "string" || !c.text.trim())) {
-        return json(res, 400, { ok: false, error: "expected non-empty comments" });
+      // omp creates the file lazily, after the first assistant turn. The
+      // matching live hook can already take prompts, but --resume cannot.
+      const link = terminalLink(t.id);
+      if (!t.session || (!link && !existsSync(t.session))) return json(res, 400, { ok: false, error: "no associated session" });
+      if (payload.session && payload.session !== t.session) return json(res, 409, { ok: false, error: "Session changed. Check the transcript before resending." });
+      const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
+      const comments = payload.comments ?? [];
+      if (!Array.isArray(comments) || (!comments.length && !prompt) || comments.some(c => typeof c?.text !== "string" || !c.text.trim())) {
+        return json(res, 400, { ok: false, error: "expected a prompt or non-empty comments" });
+      }
+      const mode = payload.mode ?? "queue";
+      if (mode !== "queue" && mode !== "now") return json(res, 400, { ok: false, error: "invalid delivery mode" });
+      if (running.has(t.id) || !link) {
+        const warning = confirmBackground(t, payload);
+        if (warning) return json(res, warning.code, warning);
       }
       const review = {
-        block: commentBlock(comments), compact: !!payload.compact,
-        label: `review (${comments.length} comment${comments.length > 1 ? "s" : ""})`,
+        id: inbox.promptId(), mode, compact: !!payload.compact,
+        block: [prompt, comments.length ? commentBlock(comments) : ""].filter(Boolean).join("\n\n"),
+        preview: [prompt, ...comments.map(c => c.text.trim())].filter(Boolean).join(" · "),
+        label: comments.length ? `review (${comments.length} comment${comments.length === 1 ? "" : "s"})` : "prompt",
       };
-      if (running.has(t.id)) {
+      const worker = running.get(t.id);
+      if (worker) {
         const pending = queue.get(t.id) || [];
-        pending.push(review);
+        if (mode === "now") {
+          if (!worker.interrupt?.("Send now requested")) return json(res, 409, { ok: false, error: "Worker is starting or stopping. Try again shortly." });
+          pending.unshift(review);
+        } else pending.push(review);
         queue.set(t.id, pending);
-        appendEvent("reviewer", { op: "log", id: t.id, text: `${review.label} queued until the current session finishes` });
-        return json(res, 202, { ok: true, queued: true, ...snapshot() });
+        return json(res, 202, { ok: true, queued: true, target: "worker" });
       }
-      const r = await runReview(t, review);
-      return json(res, r.code, { ...r, ...snapshot() });
+      const r = await runReview(t, review, link);
+      return json(res, r.code, r);
     }
     // static client assets (css/js split out of the page templates) + vendored libs
     if (req.method === "GET" && (m = url.pathname.match(/^\/assets\/((?:vendor\/(?:fonts\/)?)?[A-Za-z0-9_-]+(?:\.min)?\.(?:css|js|woff2))$/))) {
@@ -489,7 +553,7 @@ const server = createServer(async (req, res) => {
       const events = readAllEvents();
       const t = findTask(m[1], events);
       describeSession(t);
-      return t ? json(res, 200, { rev: events.length, running: running.has(t.id), terminal: !!terminalLink(t.id), task: t }) : json(res, 404, { ok: false, error: "no such task" });
+      return t ? json(res, 200, { rev: events.length, running: running.has(t.id), ...queueState(t), task: t }) : json(res, 404, { ok: false, error: "no such task" });
     }
     if (req.method === "GET" && (m = url.pathname.match(/^\/artifact\/(t_[a-z0-9]+)\/(a_[a-z0-9]+)$/))) return serveArtifact(req, res, m[1], m[2]);
     if (url.pathname === "/favicon.ico") return send(res, 204, "text/plain", "");
@@ -701,6 +765,10 @@ const DETAIL = `<!doctype html><html><head><meta charset="utf-8">
   <div class="crumb"><a href="/" target="_top">&#8592; omp-board</a> <span class="khint" id="toolstog" title="expand/collapse reasoning (t)">reasoning: hidden</span> <span class="khint" id="khbtn" title="keyboard shortcuts">? keys</span></div>
   <h1 id="title">&hellip;</h1>
   <div class="meta" id="meta"></div>
+  <details id="pending" open hidden>
+    <summary id="pendingCount"></summary>
+    <div id="pendingList"></div>
+  </details>
 </header>
 <nav id="rail">
   <div id="railhd"><span>turns</span><span class="sp"></span><button id="railtog" title="collapse (m)">&#171;</button></div>
@@ -711,6 +779,7 @@ const DETAIL = `<!doctype html><html><head><meta charset="utf-8">
   <div id="notes"></div>
   <div id="logbox"></div>
   <div id="review"></div>
+  <textarea id="prompt" rows="2" placeholder="Message this session…" aria-label="Message this session" hidden></textarea>
 </main>
 <button id="capbtn" hidden>&#128230; artifacts (<span id="capn">0</span>)</button>
 <dialog id="artdlg">
@@ -725,7 +794,8 @@ const DETAIL = `<!doctype html><html><head><meta charset="utf-8">
   <span class="sp"></span>
   <span id="barmsg"></span>
   <span class="kbd" title="send batch">&#8984;&#8617;</span>
-  <button class="send" id="send">Done &mdash; send as prompt &rarr;</button>
+  <button class="send now" id="sendNow" title="Interrupt the current task">Send now</button>
+  <button class="send" id="send">Queue</button>
 </div>
 <div id="kh"><div class="box">
   <h3>keyboard</h3>

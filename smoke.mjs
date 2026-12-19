@@ -143,6 +143,50 @@ try {
   writeFileSync(path, message("See `sample.txt`."));
   ok("an exact file mention becomes readable on update", (await (await fetch(preview)).text()) === "preview");
 
+  const review = { taskId, prompt: "Audit the orchard" };
+  const warning = await (await post("review", review)).json();
+  ok("offline prompt requires consent before launch", warning.code === 409 && warning.confirmation && warning.error.includes("fork"));
+  const compact = await (await post("review", { ...review, compact: true, confirmation: warning.confirmation })).json();
+  ok("full resume consent cannot authorize compact resume", compact.code === 409 && compact.error.includes("Compact"));
+  ok("confirmed background send reaches the executable", (await post("review", { ...review, confirmation: warning.confirmation })).status === 500);
+  const resume = await (await post("spawn", { taskId })).json();
+  ok("card resume asks before a possible fork", resume.code === 409 && resume.confirmation);
+
+  const { enqueue, deliver, pending } = await import("./inbox.mjs");
+  const file = (await (await fetch(base + "/api/task/" + taskId)).json()).task.session;
+  const task = async () => (await (await fetch(base + "/api/task/" + taskId)).json());
+  mkdirSync(join(dir,"live"), { recursive: true });
+  const heartbeat = (ts, queue=true) => writeFileSync(join(dir,"live",taskId+".json"),JSON.stringify({ file, ts, pid:process.pid, queue, busy:true }));
+  heartbeat(Date.now());
+  const terminalId = enqueue(taskId, { origin:"terminal", mode:"queue", file, text:"Check stock" });
+  const queued = await post("review", review);
+  const immediate = await post("review", { taskId, mode:"now", comments:[{ turn:0, text:"Stop counting" }] });
+  const state = await task();
+  ok("live queue separates prompt origins and prioritizes steering", queued.status === 202 && immediate.status === 202 &&
+    state.pending[0].mode === "now" && state.pending[0].text === "Stop counting" &&
+    state.pending.some(p => p.origin === "terminal" && p.text === "Check stock") &&
+    state.pending.some(p => p.origin === "board" && p.text === review.prompt));
+  const cancel = id => post("cancel-prompt", {taskId, id});
+  const [claimed, cancelled] = [pending(taskId)[0], pending(taskId).find(m => m.id === terminalId)];
+  ok("cancel removes exactly one item and rejects stale or invalid IDs", (await cancel(terminalId)).ok &&
+    (await cancel(terminalId)).status === 409 && (await cancel("../review.jsonl")).status === 409 &&
+    (await task()).pending.length === 2);
+  let received = "";
+  await deliver(taskId, cancelled, text => { received=text; });
+  ok("a cancelled prompt cannot be delivered", !received);
+  await deliver(taskId, claimed, async text => {
+    received = text;
+    ok("cancellation loses cleanly after a claim", (await cancel(claimed.id)).status === 409);
+  });
+  ok("steering delivers the formatted review, not the preview", received.includes("turn 0") && received.includes("Stop counting"));
+  const waiting = pending(taskId)[0];
+  await deliver(taskId, waiting, async () => { throw new Error("not accepted"); }).catch(e => { if (e.message !== "not accepted") throw e; });
+  heartbeat(Date.now()-20000);
+  ok("failed admission survives a stale terminal without auto-forking", (await task()).pending[0]?.waiting &&
+    (await post("review", review)).status === 409 && (await cancel(waiting.id)).ok);
+  heartbeat(Date.now(), false);
+  ok("legacy links cannot silently turn steering into a follow-up", (await post("review", { ...review, mode:"now" })).status === 409 && !pending(taskId).length);
+
   const auto = "t_auto";
   const autoFile = join(dir, "sessions", "auto.jsonl");
   lib.appendEvent("hook", { op: "add", id: auto, session: autoFile, autoTitle: true, project: "orchard", title: "New session in orchard" });
@@ -151,6 +195,9 @@ try {
   const firstPrompt = lib.promptSummary("<system-reminder>ignore</system-reminder> Check the harvest");
   lib.appendEvent("hook", { op: "update", id: auto, firstPrompt });
   ok("first prompt names the card before transcript creation", (await card()).title === "Check the harvest");
+  writeFileSync(join(dir,"live",auto+".json"),JSON.stringify({ file:autoFile, ts:Date.now(), pid:process.pid, queue:true, busy:true }));
+  ok("live terminal accepts prompts before the transcript is flushed", (await post("review", {taskId:auto, prompt:"Check rainfall"})).status === 202 &&
+    pending(auto)[0]?.text === "Check rainfall");
   writeFileSync(autoFile, '{"type":"title","title":"Harvest report"}\n{"type":"session","title":"Older title"}\n');
   ok("omp title replaces the prompt without another board event", (await card()).title === "Harvest report");
   await post("edit", { edits: [{ op: "update", id: auto, title: "My harvest" }] });

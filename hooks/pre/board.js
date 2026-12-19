@@ -13,7 +13,7 @@
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { readFileSync, writeFileSync, renameSync, unlinkSync, readdirSync, mkdirSync, realpathSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync, realpathSync } from "node:fs";
 
 // where lib.mjs/attach.mjs live: TODO_BOARD_CODE, else two levels up from this
 // file (hooks/pre/ -> repo root). Data dir is lib's own TODO_BOARD_DIR.
@@ -23,6 +23,7 @@ const CAP_MIN = Number(process.env.TODO_BOARD_AUTOCAP_MIN || 400); // min chars 
 const PINNED = /^t_[a-z0-9]+$/.test(process.env.TODO_BOARD_TASK || "") ? process.env.TODO_BOARD_TASK : null;
 
 let _lib = null;
+const inbox = () => import(pathToFileURL(join(BOARD_DIR, "inbox.mjs")).href);
 async function lib() {
   if (!_lib) _lib = await import(pathToFileURL(join(BOARD_DIR, "lib.mjs")).href);
   return _lib;
@@ -147,6 +148,7 @@ function register(pi, auto) {
     if (!old) return;
     link = null;
     try { old.owner.clearTimer(old.timer); } catch (e) { log("timer: " + e.message); }
+    if (old.widget) old.ctx.ui.setWidget("board-queue", undefined);
     if (!old.live) return;
     try {
       const record = JSON.parse(readFileSync(old.live, "utf8"));
@@ -154,7 +156,7 @@ function register(pi, auto) {
     } catch (e) { if (e.code !== "ENOENT") log("unlink: " + e.message); }
   };
   const linkTick = async (active) => {
-    const L = await lib();
+    const [L, Q] = await Promise.all([lib(), inbox()]);
     if (link !== active) return;
     const { id, file, sess } = active;
     if (keyOf(active.ctx) !== file) return stopLink();
@@ -163,44 +165,42 @@ function register(pi, auto) {
       mkdirSync(join(root, "live"), { recursive: true });
       active.live = join(root, "live", id + ".json");
     }
-    const tmp = active.live + "." + process.pid;
-    writeFileSync(tmp, JSON.stringify({ pid: process.pid, file, ts: Date.now() }));
-    renameSync(tmp, active.live);
-
-    // Keep heartbeating during a slow send, but never drain two batches at once.
+    const busy = !active.ctx.isIdle();
+    if (active.busy !== busy || Date.now() - active.beat >= 3000) {
+      const tmp = active.live + "." + process.pid;
+      writeFileSync(tmp, JSON.stringify({ pid: process.pid, file, ts: Date.now(), queue: true, busy }));
+      renameSync(tmp, active.live);
+      active.busy = busy;
+      active.beat = Date.now();
+    }
     if (active.draining) return;
-    const box = join(root, "inbox", id);
-    let names;
-    try { names = readdirSync(box).filter((n) => n.endsWith(".json")).sort(); }
-    catch (e) { if (e.code === "ENOENT") return; throw e; }
+    const items = linkedItems(Q, active);
+    showQueue(active, items);
+    const next = items[0];
+    if (!next || (next.mode !== "now" && (busy || active.ctx.hasPendingMessages()))) return;
     active.draining = true;
     try {
-      for (const n of names) {
-        if (link !== active || keyOf(active.ctx) !== file) break;
-        const path = join(box, n), claimed = path + ".taken" + process.pid;
-        try { renameSync(path, claimed); }
-        catch (e) { if (e.code === "ENOENT") continue; throw e; } // another process won it
-        let msg, idle;
-        try {
-          const raw = readFileSync(claimed, "utf8");
-          try { msg = JSON.parse(raw); } catch { /* invalid JSON */ }
-          if (typeof msg?.text !== "string" || !msg.text.trim()) {
-            renameSync(claimed, path + ".invalid");
-            log("invalid inbox message: " + n);
-            continue;
-          }
-          idle = typeof active.ctx.isIdle !== "function" || active.ctx.isIdle();
-          if (idle) await pi.sendUserMessage(msg.text);
-          else await pi.sendUserMessage(msg.text, { deliverAs: "followUp" });
-        } catch (e) {
-          // Do not acknowledge a review until the terminal accepts it.
-          renameSync(claimed, path);
-          throw e;
-        }
-        unlinkSync(claimed);
-        L.appendEvent(sess, { op: "log", id, text: `📥 ${msg.label || "board message"} delivered into the terminal session (pid ${process.pid})${idle ? "" : ", queued behind the current turn"}` });
-      }
+      // Explicit modes return on admission, not at the end of the entire
+      // run. A later steer must still be able to interrupt that run.
+      const sent = await Q.deliver(id, next, text => pi.sendUserMessage(text, {
+        deliverAs: next.mode === "now" ? "steer" : "followUp",
+      }));
+      if (sent) L.appendEvent(sess, { op: "log", id, text: `${next.origin || "board"} ${next.mode === "now" ? "steer" : "prompt"} accepted by terminal` });
     } finally { active.draining = false; }
+  };
+  const linkedItems = (Q, active) => Q.pending(active.id).filter(m => !m.file || sessionKey(m.file) === sessionKey(active.file));
+  const shortId = item => item.id.split("_")[1].slice(0, 8);
+  const queueLine = m => {
+    const text = (m.preview || m.text).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 72);
+    return `${shortId(m)} · ${m.origin || "board"} · ${m.mode === "now" ? "now" : "queued"} · ${text}`;
+  };
+  const showQueue = (active, items) => {
+    const key = items.map(m => m.id).join(",");
+    if (key === active.widget) return;
+    const lines = items.slice(0, 3).map(queueLine);
+    if (items.length) lines.push(`${items.length} pending · /board cancel <id> · /board now <message>`);
+    active.ctx.ui.setWidget("board-queue", items.length ? lines : undefined);
+    active.widget = key;
   };
   const startLink = (ctx, st) => {
     if (ctx.mode !== "tui" || ctx.agent?.kind === "sub" || PINNED) return;
@@ -208,12 +208,44 @@ function register(pi, auto) {
     if (link && link.id === st.taskId && link.file === file) { link.ctx = ctx; return; }
     stopLink();
     if (!st.taskId || !file) return;
-    const active = { ctx, owner: ctx, file, id: st.taskId, sess: st.sess };
+    const active = { ctx, owner: ctx, file, id: st.taskId, sess: st.sess, widget: "" };
     const tick = () => linkTick(active).catch((e) => log("link: " + e.message));
-    active.timer = ctx.setInterval(tick, 3000);
+    active.timer = ctx.setInterval(tick, 750);
     link = active;
     tick();
   };
+
+  // omp exposes only a boolean for its native pending messages. Hold busy
+  // text in the shared queue until admission; leave commands and media native.
+  pi.on("input", async (event, ctx) => {
+    const active = link;
+    if (!active || event.source !== "interactive" || ctx.mode !== "tui" || ctx.agent?.kind === "sub" ||
+        keyOf(ctx) !== active.file || event.images?.length) return;
+    const text = event.text.trim();
+    const cmd = /^\/board\s+(queue|now|cancel)(?:\s+([\s\S]*))?$/.exec(text);
+    if (!cmd && (!text || /^(?:[\/!#?]|->|=>)/.test(text) || /<(?:SEC|IMG|ATT|VID|AUD|MDL)\b|\$\$(?:SEC|IMG|ATT|VID|AUD|MDL)\d+\$\$/.test(text))) return;
+    try {
+      const Q = await inbox();
+      if (link !== active || keyOf(ctx) !== active.file) return;
+      const items = linkedItems(Q, active);
+      if (cmd?.[1] === "cancel") {
+        const matches = items.filter(m => shortId(m) === cmd[2]);
+        const removed = matches.length === 1 && Q.cancel(active.id, matches[0].id);
+        ctx.ui.notify(removed ? "Cancelled pending prompt" : "Use /board cancel <pending id>", removed ? "info" : "warning");
+      } else if (cmd && !cmd[2]) {
+        ctx.ui.notify(cmd[1] === "queue" ? items.map(queueLine).join("\n") || "No pending prompts" : "Use /board now <message>", "info");
+      } else {
+        if (!cmd && ctx.isIdle() && !items.length && !active.draining) return;
+        const mode = cmd?.[1] === "now" ? "now" : "queue";
+        Q.enqueue(active.id, { text: cmd ? cmd[2] : text, file: active.file, origin: "terminal", mode });
+      }
+      linkTick(active).catch(e => log("queue: " + e.message));
+      return { handled: true };
+    } catch (e) {
+      log("input: " + e.message);
+      if (cmd) { ctx.ui.notify("Queue failed: " + e.message, "error"); return { handled: true }; }
+    }
+  });
 
   // inject the live backlog into context every turn
   pi.on("before_agent_start", async (event, ctx) => {
@@ -296,7 +328,7 @@ function register(pi, auto) {
 
   // /board <sub> [args] — report + attach from inside a session
   pi.registerCommand("board", {
-    description: "omp-board: list|add|claim|note|log|attach|figure|status|task|done|block",
+    description: "omp-board: queue|now|cancel|list|add|claim|note|log|attach|figure|status|task|done|block",
     handler: async (args, ctx) => {
       const say = async (t) => { try { await pi.sendMessage({ role: "user", content: [{ type: "text", text: t }] }); } catch {} };
       try {
